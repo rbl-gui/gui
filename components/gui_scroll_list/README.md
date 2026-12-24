@@ -61,10 +61,23 @@ the input record.
 - `render_rbos_fb`, `render_rbos_fb_virtual`, `fb_frame`
 - `render_wasm`, `render_wasm_virtual`, `wasm_frame`
 
-TUI rows are grapheme-aware: widths count Unicode grapheme clusters and never
-slice byte offsets, so multi-byte UTF-8 text is padded/truncated without
-producing invalid text. Labels are sanitized to a single line (CR/LF/TAB become
-spaces).
+TUI rows are grapheme- and terminal-cell-aware: widths count terminal display
+cells (CJK and emoji wide glyphs are two cells, combining marks are zero) and
+never slice byte offsets, so multi-byte UTF-8 text is padded/truncated without
+producing invalid text. Labels are sanitized to a single line: CR/LF/TAB and
+Unicode line separators become spaces, while C0/C1 controls, ESC/CSI/OSC
+sequences, bidi overrides, and zero-width formatting characters are stripped.
+Text processing is bounded before grapheme segmentation, malformed UTF-8 is
+validated and stripped before sanitization, wide East Asian and emoji script
+blocks count as two cells, and valid emoji/script ZWJ sequences are preserved
+within bounded chains. Virtual label callbacks that are non-callable or throw
+degrade to blank labels.
+
+Framebuffer dimensions are capped (maximum height `16384`, maximum area
+`16777216` pixels); row heights are scaled to fit the capped frame so every
+reported visible row is painted inside the clip and the framebuffer scrollbar
+matches `scrollbar(state)` row geometry. Layout colors must be `#RGB`,
+`#RRGGBB`, or `#RRGGBBAA` hexadecimal values or they fall back to defaults.
 
 Framebuffer and WASM frames return:
 

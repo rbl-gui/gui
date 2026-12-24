@@ -36,6 +36,9 @@ module gui_scroll_list
   export y_for_index
   export safe_text
   export sanitize_line
+  export clean_utf8_bytes
+  export clamp_whole_checked
+  export clamp_step_checked
   export spaces
   export text_width
   export truncate_text
@@ -91,11 +94,43 @@ module gui_scroll_list
     give 4096
   end
 
-  to clamp_whole(value, fallback, least, most)
+  to max_frame_height_value()
+    give 16384
+  end
+
+  to max_frame_pixels_value()
+    give 16777216
+  end
+
+  to max_sanitize_chars_value()
+    give 16384
+  end
+
+  to max_frame_text_chars_value()
+    give 262144
+  end
+
+  to max_container_items_value()
+    give 32
+  end
+
+  to max_container_chars_value()
+    give 512
+  end
+
+  to max_marker_cells_value()
+    give 8
+  end
+
+  to max_zwj_emoji_components_value()
+    give 8
+  end
+
+  to clamp_whole_checked(value, fallback, least, most, nonfinite)
     if not (is_number(value)) then
       give fallback
     end
-    if value != value then
+    if nonfinite or value != value then
       give fallback
     end
     if value < least then
@@ -105,6 +140,10 @@ module gui_scroll_list
       give most
     end
     give floor(value)
+  end
+
+  to clamp_whole(value, fallback, least, most)
+    give clamp_whole_checked(value, fallback, least, most, no)
   end
 
   to pack_state(total, height, scroll_top, selected, overscan, row_height)
@@ -167,10 +206,34 @@ module gui_scroll_list
     give scroll_to(state, index)
   end
 
+  to clamp_step_checked(gsl_83_value, gsl_83_fallback, gsl_83_least, gsl_83_most, gsl_83_nonfinite)
+    if not (is_number(gsl_83_value)) then
+      give gsl_83_fallback
+    end
+    if gsl_83_nonfinite or gsl_83_value != gsl_83_value then
+      give gsl_83_fallback
+    end
+    if gsl_83_value < gsl_83_least then
+      give gsl_83_least
+    end
+    if gsl_83_value > gsl_83_most then
+      give gsl_83_most
+    end
+    let gsl_83_whole = floor(gsl_83_value)
+    if gsl_83_value < 0 and gsl_83_whole != gsl_83_value then
+      set gsl_83_whole to gsl_83_whole + 1
+    end
+    give gsl_83_whole
+  end
+
+  to clamp_step(gsl_83_value, gsl_83_fallback, gsl_83_least, gsl_83_most)
+    give clamp_step_checked(gsl_83_value, gsl_83_fallback, gsl_83_least, gsl_83_most, no)
+  end
+
   to scroll_by(state, delta)
     let gsl_14_s = clamp_state(state)
     let gsl_14_bound = max_total_value()
-    let gsl_14_step = clamp_whole(delta, 0, 0 - gsl_14_bound, gsl_14_bound)
+    let gsl_14_step = clamp_step(delta, 0, 0 - gsl_14_bound, gsl_14_bound)
     let gsl_14_limit = gsl_14_s.total - gsl_14_s.height
     if gsl_14_limit < 0 then
       set gsl_14_limit to 0
@@ -470,7 +533,7 @@ module gui_scroll_list
     if is_number(gsl_37_s.selected) then
       set gsl_37_base to gsl_37_s.selected
     end
-    let gsl_37_step = clamp_whole(delta, 0, 0 - max_total_value(), max_total_value())
+    let gsl_37_step = clamp_step(delta, 0, 0 - max_total_value(), max_total_value())
     let gsl_37_target = gsl_37_base + gsl_37_step
     if gsl_37_target < 0 then
       set gsl_37_target to 0
@@ -566,118 +629,1339 @@ module gui_scroll_list
   // UTF-8-safe text helpers (grapheme based, never byte slicing)
   // ---------------------------------------------------------------------------
 
-  to safe_text(value)
-    if value is nothing then
+  to is_scalar_text_value(gsl_41_v)
+    if gsl_41_v is nothing then
+      give yes
+    end
+    if is_text(gsl_41_v) then
+      give yes
+    end
+    if is_number(gsl_41_v) then
+      give yes
+    end
+    if type_of(gsl_41_v) == "yes/no" then
+      give yes
+    end
+    give no
+  end
+
+  to scalar_text_size(gsl_42_v)
+    if gsl_42_v is nothing then
+      give 0
+    end
+    if is_text(gsl_42_v) then
+      give length of gsl_42_v
+    end
+    if is_number(gsl_42_v) then
+      give length of to_text(gsl_42_v)
+    end
+    if type_of(gsl_42_v) == "yes/no" then
+      give 4
+    end
+    give 0
+  end
+
+  to scalar_items_within(gsl_44_items, gsl_44_budget)
+    if gsl_44_budget < 0 then
+      give no
+    end
+    if length of gsl_44_items > max_container_items_value() then
+      give no
+    end
+    let gsl_44_total = 0
+    let gsl_44_i = 0
+    while gsl_44_i < length of gsl_44_items
+      let gsl_44_v = gsl_44_items[gsl_44_i]
+      if not (is_scalar_text_value(gsl_44_v)) then
+        give no
+      end
+      set gsl_44_total to gsl_44_total + scalar_text_size(gsl_44_v)
+      if gsl_44_total > gsl_44_budget then
+        give no
+      end
+      set gsl_44_i to gsl_44_i + 1
+    end
+    give yes
+  end
+
+  to scalar_items_bounded(gsl_44_items)
+    give scalar_items_within(gsl_44_items, max_container_chars_value())
+  end
+
+  to scalar_record_bounded(gsl_45_v)
+    let gsl_45_ks = keys(gsl_45_v)
+    if length of gsl_45_ks > max_container_items_value() then
+      give no
+    end
+    let gsl_45_budget = max_container_chars_value()
+    let gsl_45_i = 0
+    while gsl_45_i < length of gsl_45_ks
+      let gsl_45_k = gsl_45_ks[gsl_45_i]
+      if not (is_text(gsl_45_k)) then
+        give no
+      end
+      let gsl_45_klen = length of gsl_45_k
+      if gsl_45_klen > gsl_45_budget then
+        give no
+      end
+      set gsl_45_budget to gsl_45_budget - gsl_45_klen
+      let gsl_45_vv = collections.field(gsl_45_v, gsl_45_k)
+      if not (is_scalar_text_value(gsl_45_vv)) then
+        give no
+      end
+      let gsl_45_vlen = scalar_text_size(gsl_45_vv)
+      if gsl_45_vlen > gsl_45_budget then
+        give no
+      end
+      set gsl_45_budget to gsl_45_budget - gsl_45_vlen
+      set gsl_45_i to gsl_45_i + 1
+    end
+    give yes
+  end
+
+  to is_simple_container(gsl_45_v)
+    if is_list(gsl_45_v) then
+      give scalar_items_bounded(gsl_45_v)
+    end
+    if is_record(gsl_45_v) then
+      give scalar_record_bounded(gsl_45_v)
+    end
+    give no
+  end
+
+  to coerce_text_limited(gsl_46_v, gsl_46_limit)
+    let gsl_46_lim = clamp_whole(gsl_46_limit, 0, 0, max_sanitize_chars_value())
+    if gsl_46_lim <= 0 then
       give ""
     end
-    if is_text(value) then
-      give value
+    if gsl_46_v is nothing then
+      give ""
     end
-    if is_number(value) then
-      give to_text(value)
+    if is_text(gsl_46_v) then
+      if length of gsl_46_v > gsl_46_lim then
+        give text.slice(gsl_46_v, 0, gsl_46_lim)
+      end
+      give gsl_46_v
     end
-    if is_list(value) then
-      give to_text(value)
+    if is_number(gsl_46_v) then
+      let gsl_46_num = to_text(gsl_46_v)
+      if length of gsl_46_num > gsl_46_lim then
+        give text.slice(gsl_46_num, 0, gsl_46_lim)
+      end
+      give gsl_46_num
     end
-    if is_record(value) then
-      give to_text(value)
+    if type_of(gsl_46_v) == "yes/no" then
+      give to_text(gsl_46_v)
     end
-    let gsl_41_kind = type_of(value)
-    if gsl_41_kind == "yes/no" then
-      give to_text(value)
+    if is_simple_container(gsl_46_v) then
+      let gsl_46_rep = to_text(gsl_46_v)
+      if length of gsl_46_rep > gsl_46_lim then
+        give text.slice(gsl_46_rep, 0, gsl_46_lim)
+      end
+      give gsl_46_rep
     end
     give ""
   end
 
-  to sanitize_line(value)
-    let gsl_42_s = safe_text(value)
-    set gsl_42_s to text.replace(gsl_42_s, "\r", " ")
-    set gsl_42_s to text.replace(gsl_42_s, "\n", " ")
-    set gsl_42_s to text.replace(gsl_42_s, "\t", " ")
-    give gsl_42_s
+  to utf8_char_step(gsl_70b_b, gsl_70b_n, gsl_70b_i)
+    if gsl_70b_i < 0 or gsl_70b_i >= gsl_70b_n then
+      give 0
+    end
+    let gsl_70b_b0 = gsl_70b_b[gsl_70b_i]
+    if gsl_70b_b0 < 128 then
+      give 1
+    end
+    if gsl_70b_b0 >= 194 and gsl_70b_b0 <= 223 then
+      if gsl_70b_i + 1 >= gsl_70b_n then
+        give 0
+      end
+      let gsl_70b_c1 = gsl_70b_b[gsl_70b_i + 1]
+      if gsl_70b_c1 < 128 or gsl_70b_c1 > 191 then
+        give 0
+      end
+      give 2
+    end
+    if gsl_70b_b0 >= 224 and gsl_70b_b0 <= 239 then
+      if gsl_70b_i + 2 >= gsl_70b_n then
+        give 0
+      end
+      let gsl_70b_c1 = gsl_70b_b[gsl_70b_i + 1]
+      let gsl_70b_c2 = gsl_70b_b[gsl_70b_i + 2]
+      if gsl_70b_c2 < 128 or gsl_70b_c2 > 191 then
+        give 0
+      end
+      if gsl_70b_b0 == 224 then
+        if gsl_70b_c1 < 160 or gsl_70b_c1 > 191 then
+          give 0
+        end
+        give 3
+      end
+      if gsl_70b_b0 == 237 then
+        if gsl_70b_c1 < 128 or gsl_70b_c1 > 159 then
+          give 0
+        end
+        give 3
+      end
+      if gsl_70b_c1 < 128 or gsl_70b_c1 > 191 then
+        give 0
+      end
+      give 3
+    end
+    if gsl_70b_b0 >= 240 and gsl_70b_b0 <= 244 then
+      if gsl_70b_i + 3 >= gsl_70b_n then
+        give 0
+      end
+      let gsl_70b_c1 = gsl_70b_b[gsl_70b_i + 1]
+      let gsl_70b_c2 = gsl_70b_b[gsl_70b_i + 2]
+      let gsl_70b_c3 = gsl_70b_b[gsl_70b_i + 3]
+      if gsl_70b_c2 < 128 or gsl_70b_c2 > 191 or gsl_70b_c3 < 128 or gsl_70b_c3 > 191 then
+        give 0
+      end
+      if gsl_70b_b0 == 240 then
+        if gsl_70b_c1 < 144 or gsl_70b_c1 > 191 then
+          give 0
+        end
+        give 4
+      end
+      if gsl_70b_b0 == 244 then
+        if gsl_70b_c1 < 128 or gsl_70b_c1 > 143 then
+          give 0
+        end
+        give 4
+      end
+      if gsl_70b_c1 < 128 or gsl_70b_c1 > 191 then
+        give 0
+      end
+      give 4
+    end
+    give 0
   end
 
-  to spaces(count)
-    let gsl_43_n = clamp_whole(count, 0, 0, max_text_width_value())
+  to clean_utf8_bytes(gsl_70c_b)
+    if not (is_list(gsl_70c_b)) then
+      give ""
+    end
+    let gsl_70c_n = length of gsl_70c_b
+    let gsl_70c_i = 0
+    let gsl_70c_valid = yes
+    while gsl_70c_i < gsl_70c_n
+      let gsl_70c_step = utf8_char_step(gsl_70c_b, gsl_70c_n, gsl_70c_i)
+      if gsl_70c_step == 0 then
+        set gsl_70c_valid to no
+        break
+      end
+      set gsl_70c_i to gsl_70c_i + gsl_70c_step
+    end
+    if gsl_70c_valid then
+      give bytes.text(gsl_70c_b)
+    end
+    let gsl_70c_out = []
+    set gsl_70c_i to 0
+    while gsl_70c_i < gsl_70c_n
+      let gsl_70c_step = utf8_char_step(gsl_70c_b, gsl_70c_n, gsl_70c_i)
+      if gsl_70c_step == 0 then
+        set gsl_70c_i to gsl_70c_i + 1
+      else
+        let gsl_70c_j = 0
+        while gsl_70c_j < gsl_70c_step
+          set gsl_70c_out to push(gsl_70c_out, gsl_70c_b[gsl_70c_i + gsl_70c_j])
+          set gsl_70c_j to gsl_70c_j + 1
+        end
+        set gsl_70c_i to gsl_70c_i + gsl_70c_step
+      end
+    end
+    give bytes.text(gsl_70c_out)
+  end
+
+  to clean_utf8_text(gsl_70c_s)
+    if not (is_text(gsl_70c_s)) then
+      give ""
+    end
+    give clean_utf8_bytes(bytes.from_text(gsl_70c_s))
+  end
+
+  to codepoint_from_char(gsl_70_ch)
+    let gsl_70_b = bytes.from_text(gsl_70_ch)
+    let gsl_70_n = length of gsl_70_b
+    if gsl_70_n == 0 then
+      give 0
+    end
+    let gsl_70_step = utf8_char_step(gsl_70_b, gsl_70_n, 0)
+    if gsl_70_step == 0 or gsl_70_step != gsl_70_n then
+      give -1
+    end
+    let gsl_70_b0 = gsl_70_b[0]
+    if gsl_70_step == 1 then
+      give gsl_70_b0
+    end
+    if gsl_70_step == 2 then
+      give (gsl_70_b0 - 192) * 64 + (gsl_70_b[1] - 128)
+    end
+    if gsl_70_step == 3 then
+      give (gsl_70_b0 - 224) * 4096 + (gsl_70_b[1] - 128) * 64 + (gsl_70_b[2] - 128)
+    end
+    give (gsl_70_b0 - 240) * 262144 + (gsl_70_b[1] - 128) * 4096 + (gsl_70_b[2] - 128) * 64 + (gsl_70_b[3] - 128)
+  end
+
+  to is_printable_ascii_text(gsl_86_s)
+    if not (is_text(gsl_86_s)) then
+      give no
+    end
+    let gsl_86_b = bytes.from_text(gsl_86_s)
+    let gsl_86_n = length of gsl_86_b
+    let gsl_86_i = 0
+    while gsl_86_i < gsl_86_n
+      let gsl_86_c = gsl_86_b[gsl_86_i]
+      if gsl_86_c < 32 or gsl_86_c > 126 then
+        give no
+      end
+      set gsl_86_i to gsl_86_i + 1
+    end
+    give yes
+  end
+
+  to is_forbidden_codepoint(gsl_71_cp)
+    if gsl_71_cp < 0 or gsl_71_cp > 1114111 then
+      give yes
+    end
+    if gsl_71_cp == 65533 then
+      give yes
+    end
+    if gsl_71_cp < 32 then
+      give yes
+    end
+    if gsl_71_cp == 127 then
+      give yes
+    end
+    if gsl_71_cp >= 128 and gsl_71_cp <= 159 then
+      give yes
+    end
+    if gsl_71_cp == 1564 or gsl_71_cp == 173 or gsl_71_cp == 847 then
+      give yes
+    end
+    if gsl_71_cp >= 8203 and gsl_71_cp <= 8204 then
+      give yes
+    end
+    if gsl_71_cp >= 8206 and gsl_71_cp <= 8207 then
+      give yes
+    end
+    if gsl_71_cp >= 8234 and gsl_71_cp <= 8238 then
+      give yes
+    end
+    if gsl_71_cp >= 8288 and gsl_71_cp <= 8303 then
+      give yes
+    end
+    if gsl_71_cp == 65279 then
+      give yes
+    end
+    if gsl_71_cp >= 917504 and gsl_71_cp <= 917631 then
+      give yes
+    end
+    if gsl_71_cp >= 917760 and gsl_71_cp <= 918015 then
+      give yes
+    end
+    give no
+  end
+
+  to is_emoji_zwj_codepoint(gsl_71b_cp)
+    if gsl_71b_cp >= 127744 and gsl_71b_cp <= 129791 then
+      give yes
+    end
+    if gsl_71b_cp >= 9728 and gsl_71b_cp <= 10175 then
+      give yes
+    end
+    if gsl_71b_cp >= 11013 and gsl_71b_cp <= 11015 then
+      give yes
+    end
+    give no
+  end
+
+  to is_zwj_script_codepoint(gsl_71c_cp)
+    if is_forbidden_codepoint(gsl_71c_cp) then
+      give no
+    end
+    if gsl_71c_cp >= 1536 and gsl_71c_cp <= 2303 then
+      give yes
+    end
+    if gsl_71c_cp >= 2304 and gsl_71c_cp <= 4255 then
+      give yes
+    end
+    if gsl_71c_cp >= 6016 and gsl_71c_cp <= 6319 then
+      give yes
+    end
+    if gsl_71c_cp >= 64336 and gsl_71c_cp <= 65023 then
+      give yes
+    end
+    if gsl_71c_cp >= 65136 and gsl_71c_cp <= 65279 then
+      give yes
+    end
+    give no
+  end
+
+  to skip_control_string(gsl_72c_cps, gsl_72c_start)
+    let gsl_72c_i = gsl_72c_start
+    let gsl_72c_n = length of gsl_72c_cps
+    while gsl_72c_i < gsl_72c_n
+      if gsl_72c_cps[gsl_72c_i] == 156 then
+        give gsl_72c_i + 1
+      end
+      if gsl_72c_cps[gsl_72c_i] == 27 then
+        if gsl_72c_i + 1 < gsl_72c_n then
+          if gsl_72c_cps[gsl_72c_i + 1] == 92 then
+            give gsl_72c_i + 2
+          end
+        end
+      end
+      set gsl_72c_i to gsl_72c_i + 1
+    end
+    give gsl_72c_i
+  end
+
+  to sanitize_limited(gsl_72_value, gsl_72_limit)
+    let gsl_72_s = coerce_text_limited(gsl_72_value, gsl_72_limit)
+    if length of gsl_72_s > gsl_72_limit then
+      set gsl_72_s to text.slice(gsl_72_s, 0, gsl_72_limit)
+    end
+    if is_printable_ascii_text(gsl_72_s) then
+      give gsl_72_s
+    end
+    set gsl_72_s to clean_utf8_text(gsl_72_s)
+    if is_printable_ascii_text(gsl_72_s) then
+      give gsl_72_s
+    end
+    let gsl_72_cps = []
+    let gsl_72_chs = []
+    let gsl_72_chunks = text.graphemes(gsl_72_s)
+    let gsl_72_ci = 0
+    while gsl_72_ci < length of gsl_72_chunks
+      let gsl_72_chunk = gsl_72_chunks[gsl_72_ci]
+      let gsl_72_clen = length of gsl_72_chunk
+      if gsl_72_clen <= 1 then
+        set gsl_72_chs to push(gsl_72_chs, gsl_72_chunk)
+        set gsl_72_cps to push(gsl_72_cps, codepoint_from_char(gsl_72_chunk))
+      else
+        let gsl_72_k = 0
+        while gsl_72_k < gsl_72_clen
+          let gsl_72_ch = text.slice(gsl_72_chunk, gsl_72_k, 1)
+          set gsl_72_chs to push(gsl_72_chs, gsl_72_ch)
+          set gsl_72_cps to push(gsl_72_cps, codepoint_from_char(gsl_72_ch))
+          set gsl_72_k to gsl_72_k + 1
+        end
+      end
+      set gsl_72_ci to gsl_72_ci + 1
+    end
+    let gsl_72_n = length of gsl_72_chs
+    let gsl_72_out = []
+    let gsl_72_zwj_chain = 0
+    let gsl_72_script_chain = 0
+    let gsl_72_last_emoji = no
+    let gsl_72_i = 0
+    while gsl_72_i < gsl_72_n
+      let gsl_72_cp = gsl_72_cps[gsl_72_i]
+      if gsl_72_cp == 27 then
+        set gsl_72_i to gsl_72_i + 1
+        if gsl_72_i < gsl_72_n then
+          if gsl_72_cps[gsl_72_i] == 91 then
+            set gsl_72_i to gsl_72_i + 1
+            while gsl_72_i < gsl_72_n and (gsl_72_cps[gsl_72_i] < 64 or gsl_72_cps[gsl_72_i] > 126)
+              set gsl_72_i to gsl_72_i + 1
+            end
+            if gsl_72_i < gsl_72_n then
+              set gsl_72_i to gsl_72_i + 1
+            end
+          else
+            if gsl_72_cps[gsl_72_i] == 93 then
+              set gsl_72_i to gsl_72_i + 1
+              while gsl_72_i < gsl_72_n and gsl_72_cps[gsl_72_i] != 7 and gsl_72_cps[gsl_72_i] != 27 and gsl_72_cps[gsl_72_i] != 156
+                set gsl_72_i to gsl_72_i + 1
+              end
+              if gsl_72_i < gsl_72_n then
+                if gsl_72_cps[gsl_72_i] == 27 then
+                  if gsl_72_i + 1 < gsl_72_n then
+                    if gsl_72_cps[gsl_72_i + 1] == 92 then
+                      set gsl_72_i to gsl_72_i + 2
+                    else
+                      set gsl_72_i to gsl_72_i + 1
+                    end
+                  else
+                    set gsl_72_i to gsl_72_i + 1
+                  end
+                else
+                  set gsl_72_i to gsl_72_i + 1
+                end
+              end
+            else
+              if gsl_72_cps[gsl_72_i] == 80 or gsl_72_cps[gsl_72_i] == 88 or gsl_72_cps[gsl_72_i] == 94 or gsl_72_cps[gsl_72_i] == 95 then
+                set gsl_72_i to skip_control_string(gsl_72_cps, gsl_72_i + 1)
+              else
+                if gsl_72_cps[gsl_72_i] >= 32 and gsl_72_cps[gsl_72_i] <= 126 then
+                  set gsl_72_i to gsl_72_i + 1
+                end
+              end
+            end
+          end
+        end
+      else
+        if gsl_72_cp == 155 then
+          set gsl_72_i to gsl_72_i + 1
+          while gsl_72_i < gsl_72_n and (gsl_72_cps[gsl_72_i] < 64 or gsl_72_cps[gsl_72_i] > 126)
+            set gsl_72_i to gsl_72_i + 1
+          end
+          if gsl_72_i < gsl_72_n then
+            set gsl_72_i to gsl_72_i + 1
+          end
+        else
+          if gsl_72_cp == 157 then
+            set gsl_72_i to gsl_72_i + 1
+            while gsl_72_i < gsl_72_n and gsl_72_cps[gsl_72_i] != 7 and gsl_72_cps[gsl_72_i] != 27 and gsl_72_cps[gsl_72_i] != 156
+              set gsl_72_i to gsl_72_i + 1
+            end
+            if gsl_72_i < gsl_72_n then
+              if gsl_72_cps[gsl_72_i] == 27 then
+                if gsl_72_i + 1 < gsl_72_n then
+                  if gsl_72_cps[gsl_72_i + 1] == 92 then
+                    set gsl_72_i to gsl_72_i + 2
+                  else
+                    set gsl_72_i to gsl_72_i + 1
+                  end
+                else
+                  set gsl_72_i to gsl_72_i + 1
+                end
+              else
+                set gsl_72_i to gsl_72_i + 1
+              end
+            end
+          else
+            if gsl_72_cp == 144 or gsl_72_cp == 152 or gsl_72_cp == 158 or gsl_72_cp == 159 then
+              set gsl_72_i to skip_control_string(gsl_72_cps, gsl_72_i + 1)
+            else
+              if gsl_72_cp == 9 or gsl_72_cp == 10 or gsl_72_cp == 13 or gsl_72_cp == 133 or gsl_72_cp == 8232 or gsl_72_cp == 8233 then
+              set gsl_72_out to push(gsl_72_out, " ")
+              set gsl_72_i to gsl_72_i + 1
+            else
+              if gsl_72_cp == 8205 then
+                let gsl_72_keep_zwj = no
+                if gsl_72_i > 0 and gsl_72_i + 1 < gsl_72_n then
+                  if gsl_72_last_emoji and gsl_72_zwj_chain > 0 and gsl_72_zwj_chain < max_zwj_emoji_components_value() and is_emoji_zwj_codepoint(gsl_72_cps[gsl_72_i + 1]) then
+                    set gsl_72_keep_zwj to yes
+                  end
+                  if gsl_72_script_chain > 0 and gsl_72_script_chain < max_zwj_emoji_components_value() and is_zwj_script_codepoint(gsl_72_cps[gsl_72_i - 1]) and is_zwj_script_codepoint(gsl_72_cps[gsl_72_i + 1]) then
+                    set gsl_72_keep_zwj to yes
+                  end
+                end
+                if gsl_72_keep_zwj then
+                  set gsl_72_out to push(gsl_72_out, gsl_72_chs[gsl_72_i])
+                end
+                set gsl_72_i to gsl_72_i + 1
+              else
+                if is_forbidden_codepoint(gsl_72_cp) then
+                  set gsl_72_i to gsl_72_i + 1
+                else
+                  if is_emoji_zwj_codepoint(gsl_72_cp) then
+                    if gsl_72_i > 0 and gsl_72_cps[gsl_72_i - 1] == 8205 then
+                      set gsl_72_zwj_chain to gsl_72_zwj_chain + 1
+                    else
+                      set gsl_72_zwj_chain to 1
+                    end
+                    set gsl_72_last_emoji to yes
+                    set gsl_72_script_chain to 0
+                  else
+                    if gsl_72_cp != 8419 and not (gsl_72_cp >= 65024 and gsl_72_cp <= 65039) and not (gsl_72_cp >= 127995 and gsl_72_cp <= 127999) then
+                      set gsl_72_zwj_chain to 0
+                      set gsl_72_last_emoji to no
+                    end
+                    if is_zwj_script_codepoint(gsl_72_cp) then
+                      set gsl_72_script_chain to gsl_72_script_chain + 1
+                    else
+                      set gsl_72_script_chain to 0
+                    end
+                  end
+                  set gsl_72_out to push(gsl_72_out, gsl_72_chs[gsl_72_i])
+                  set gsl_72_i to gsl_72_i + 1
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+    end
+    give join(gsl_72_out, "")
+  end
+
+  to sanitize_line(gsl_72_in)
+    give sanitize_limited(gsl_72_in, max_sanitize_chars_value())
+  end
+
+  to safe_text(value)
+    give sanitize_limited(value, max_sanitize_chars_value())
+  end
+
+  to spaces(gsl_43_in)
+    let gsl_43_n = clamp_whole(gsl_43_in, 0, 0, max_text_width_value())
     let gsl_43_out = ""
-    let gsl_43_i = 0
-    while gsl_43_i < gsl_43_n
-      set gsl_43_out to gsl_43_out + " "
-      set gsl_43_i to gsl_43_i + 1
+    let gsl_43_chunk = " "
+    let gsl_43_remaining = gsl_43_n
+    while gsl_43_remaining > 0
+      if gsl_43_remaining % 2 == 1 then
+        set gsl_43_out to gsl_43_out + gsl_43_chunk
+      end
+      set gsl_43_remaining to floor(gsl_43_remaining / 2)
+      if gsl_43_remaining > 0 then
+        set gsl_43_chunk to gsl_43_chunk + gsl_43_chunk
+      end
     end
     give gsl_43_out
   end
 
-  to text_width(value)
-    give text.grapheme_count(sanitize_line(value))
+  to cell_width_for_codepoint(gsl_73_cp)
+    if gsl_73_cp < 32 or (gsl_73_cp >= 127 and gsl_73_cp <= 159) then
+      give 0
+    end
+    if gsl_73_cp >= 768 and gsl_73_cp <= 879 then
+      give 0
+    end
+    if gsl_73_cp >= 6832 and gsl_73_cp <= 6911 then
+      give 0
+    end
+    if gsl_73_cp >= 7616 and gsl_73_cp <= 7679 then
+      give 0
+    end
+    if gsl_73_cp >= 8203 and gsl_73_cp <= 8207 then
+      give 0
+    end
+    if gsl_73_cp >= 8288 and gsl_73_cp <= 8303 then
+      give 0
+    end
+    if gsl_73_cp >= 8400 and gsl_73_cp <= 8447 then
+      give 0
+    end
+    if gsl_73_cp >= 65024 and gsl_73_cp <= 65039 then
+      give 0
+    end
+    if gsl_73_cp >= 65056 and gsl_73_cp <= 65071 then
+      give 0
+    end
+    if gsl_73_cp >= 917760 and gsl_73_cp <= 917999 then
+      give 0
+    end
+    if gsl_73_cp == 173 or gsl_73_cp == 847 then
+      give 0
+    end
+    if gsl_73_cp >= 127462 and gsl_73_cp <= 127487 then
+      give 1
+    end
+    if gsl_73_cp >= 127995 and gsl_73_cp <= 127999 then
+      give 0
+    end
+    if gsl_73_cp >= 4352 and gsl_73_cp <= 4447 then
+      give 2
+    end
+    if gsl_73_cp >= 8986 and gsl_73_cp <= 8987 then
+      give 2
+    end
+    if gsl_73_cp >= 9001 and gsl_73_cp <= 9002 then
+      give 2
+    end
+    if gsl_73_cp >= 9193 and gsl_73_cp <= 9196 then
+      give 2
+    end
+    if gsl_73_cp == 9200 then
+      give 2
+    end
+    if gsl_73_cp == 9203 then
+      give 2
+    end
+    if gsl_73_cp >= 9725 and gsl_73_cp <= 9726 then
+      give 2
+    end
+    if gsl_73_cp >= 9748 and gsl_73_cp <= 9749 then
+      give 2
+    end
+    if gsl_73_cp >= 9776 and gsl_73_cp <= 9783 then
+      give 2
+    end
+    if gsl_73_cp >= 9800 and gsl_73_cp <= 9811 then
+      give 2
+    end
+    if gsl_73_cp == 9855 then
+      give 2
+    end
+    if gsl_73_cp >= 9866 and gsl_73_cp <= 9871 then
+      give 2
+    end
+    if gsl_73_cp == 9875 then
+      give 2
+    end
+    if gsl_73_cp == 9889 then
+      give 2
+    end
+    if gsl_73_cp >= 9898 and gsl_73_cp <= 9899 then
+      give 2
+    end
+    if gsl_73_cp >= 9917 and gsl_73_cp <= 9918 then
+      give 2
+    end
+    if gsl_73_cp >= 9924 and gsl_73_cp <= 9925 then
+      give 2
+    end
+    if gsl_73_cp == 9934 then
+      give 2
+    end
+    if gsl_73_cp == 9940 then
+      give 2
+    end
+    if gsl_73_cp == 9962 then
+      give 2
+    end
+    if gsl_73_cp >= 9970 and gsl_73_cp <= 9971 then
+      give 2
+    end
+    if gsl_73_cp == 9973 then
+      give 2
+    end
+    if gsl_73_cp == 9978 then
+      give 2
+    end
+    if gsl_73_cp == 9981 then
+      give 2
+    end
+    if gsl_73_cp == 9989 then
+      give 2
+    end
+    if gsl_73_cp >= 9994 and gsl_73_cp <= 9995 then
+      give 2
+    end
+    if gsl_73_cp == 10024 then
+      give 2
+    end
+    if gsl_73_cp == 10060 then
+      give 2
+    end
+    if gsl_73_cp == 10062 then
+      give 2
+    end
+    if gsl_73_cp >= 10067 and gsl_73_cp <= 10069 then
+      give 2
+    end
+    if gsl_73_cp == 10071 then
+      give 2
+    end
+    if gsl_73_cp >= 10133 and gsl_73_cp <= 10135 then
+      give 2
+    end
+    if gsl_73_cp == 10160 then
+      give 2
+    end
+    if gsl_73_cp == 10175 then
+      give 2
+    end
+    if gsl_73_cp >= 11035 and gsl_73_cp <= 11036 then
+      give 2
+    end
+    if gsl_73_cp == 11088 then
+      give 2
+    end
+    if gsl_73_cp == 11093 then
+      give 2
+    end
+    if gsl_73_cp >= 11904 and gsl_73_cp <= 11929 then
+      give 2
+    end
+    if gsl_73_cp >= 11931 and gsl_73_cp <= 12019 then
+      give 2
+    end
+    if gsl_73_cp >= 12032 and gsl_73_cp <= 12245 then
+      give 2
+    end
+    if gsl_73_cp >= 12272 and gsl_73_cp <= 12350 then
+      give 2
+    end
+    if gsl_73_cp >= 12353 and gsl_73_cp <= 12438 then
+      give 2
+    end
+    if gsl_73_cp >= 12441 and gsl_73_cp <= 12543 then
+      give 2
+    end
+    if gsl_73_cp >= 12549 and gsl_73_cp <= 12591 then
+      give 2
+    end
+    if gsl_73_cp >= 12593 and gsl_73_cp <= 12686 then
+      give 2
+    end
+    if gsl_73_cp >= 12688 and gsl_73_cp <= 12773 then
+      give 2
+    end
+    if gsl_73_cp >= 12783 and gsl_73_cp <= 12830 then
+      give 2
+    end
+    if gsl_73_cp >= 12832 and gsl_73_cp <= 12871 then
+      give 2
+    end
+    if gsl_73_cp >= 12880 and gsl_73_cp <= 42124 then
+      give 2
+    end
+    if gsl_73_cp >= 42128 and gsl_73_cp <= 42182 then
+      give 2
+    end
+    if gsl_73_cp >= 43360 and gsl_73_cp <= 43388 then
+      give 2
+    end
+    if gsl_73_cp >= 44032 and gsl_73_cp <= 55203 then
+      give 2
+    end
+    if gsl_73_cp >= 63744 and gsl_73_cp <= 64255 then
+      give 2
+    end
+    if gsl_73_cp >= 65040 and gsl_73_cp <= 65049 then
+      give 2
+    end
+    if gsl_73_cp >= 65072 and gsl_73_cp <= 65106 then
+      give 2
+    end
+    if gsl_73_cp >= 65108 and gsl_73_cp <= 65126 then
+      give 2
+    end
+    if gsl_73_cp >= 65128 and gsl_73_cp <= 65131 then
+      give 2
+    end
+    if gsl_73_cp >= 65281 and gsl_73_cp <= 65376 then
+      give 2
+    end
+    if gsl_73_cp >= 65504 and gsl_73_cp <= 65510 then
+      give 2
+    end
+    if gsl_73_cp >= 94176 and gsl_73_cp <= 94180 then
+      give 2
+    end
+    if gsl_73_cp >= 94192 and gsl_73_cp <= 94193 then
+      give 2
+    end
+    if gsl_73_cp >= 94208 and gsl_73_cp <= 100343 then
+      give 2
+    end
+    if gsl_73_cp >= 100352 and gsl_73_cp <= 101589 then
+      give 2
+    end
+    if gsl_73_cp >= 101631 and gsl_73_cp <= 101640 then
+      give 2
+    end
+    if gsl_73_cp >= 110576 and gsl_73_cp <= 110579 then
+      give 2
+    end
+    if gsl_73_cp >= 110581 and gsl_73_cp <= 110587 then
+      give 2
+    end
+    if gsl_73_cp >= 110589 and gsl_73_cp <= 110590 then
+      give 2
+    end
+    if gsl_73_cp >= 110592 and gsl_73_cp <= 110882 then
+      give 2
+    end
+    if gsl_73_cp == 110898 then
+      give 2
+    end
+    if gsl_73_cp >= 110928 and gsl_73_cp <= 110930 then
+      give 2
+    end
+    if gsl_73_cp == 110933 then
+      give 2
+    end
+    if gsl_73_cp >= 110948 and gsl_73_cp <= 110951 then
+      give 2
+    end
+    if gsl_73_cp >= 110960 and gsl_73_cp <= 111355 then
+      give 2
+    end
+    if gsl_73_cp >= 119552 and gsl_73_cp <= 119638 then
+      give 2
+    end
+    if gsl_73_cp >= 119648 and gsl_73_cp <= 119670 then
+      give 2
+    end
+    if gsl_73_cp == 126980 then
+      give 2
+    end
+    if gsl_73_cp == 127183 then
+      give 2
+    end
+    if gsl_73_cp == 127374 then
+      give 2
+    end
+    if gsl_73_cp >= 127377 and gsl_73_cp <= 127386 then
+      give 2
+    end
+    if gsl_73_cp >= 127488 and gsl_73_cp <= 127490 then
+      give 2
+    end
+    if gsl_73_cp >= 127504 and gsl_73_cp <= 127547 then
+      give 2
+    end
+    if gsl_73_cp >= 127552 and gsl_73_cp <= 127560 then
+      give 2
+    end
+    if gsl_73_cp >= 127568 and gsl_73_cp <= 127569 then
+      give 2
+    end
+    if gsl_73_cp >= 127584 and gsl_73_cp <= 127589 then
+      give 2
+    end
+    if gsl_73_cp >= 127744 and gsl_73_cp <= 127776 then
+      give 2
+    end
+    if gsl_73_cp >= 127789 and gsl_73_cp <= 127797 then
+      give 2
+    end
+    if gsl_73_cp >= 127799 and gsl_73_cp <= 127868 then
+      give 2
+    end
+    if gsl_73_cp >= 127870 and gsl_73_cp <= 127891 then
+      give 2
+    end
+    if gsl_73_cp >= 127904 and gsl_73_cp <= 127946 then
+      give 2
+    end
+    if gsl_73_cp >= 127951 and gsl_73_cp <= 127955 then
+      give 2
+    end
+    if gsl_73_cp >= 127968 and gsl_73_cp <= 127984 then
+      give 2
+    end
+    if gsl_73_cp == 127988 then
+      give 2
+    end
+    if gsl_73_cp >= 127992 and gsl_73_cp <= 128062 then
+      give 2
+    end
+    if gsl_73_cp == 128064 then
+      give 2
+    end
+    if gsl_73_cp >= 128066 and gsl_73_cp <= 128252 then
+      give 2
+    end
+    if gsl_73_cp >= 128255 and gsl_73_cp <= 128317 then
+      give 2
+    end
+    if gsl_73_cp >= 128331 and gsl_73_cp <= 128334 then
+      give 2
+    end
+    if gsl_73_cp >= 128336 and gsl_73_cp <= 128359 then
+      give 2
+    end
+    if gsl_73_cp == 128378 then
+      give 2
+    end
+    if gsl_73_cp >= 128405 and gsl_73_cp <= 128406 then
+      give 2
+    end
+    if gsl_73_cp == 128420 then
+      give 2
+    end
+    if gsl_73_cp >= 128507 and gsl_73_cp <= 128591 then
+      give 2
+    end
+    if gsl_73_cp >= 128640 and gsl_73_cp <= 128709 then
+      give 2
+    end
+    if gsl_73_cp == 128716 then
+      give 2
+    end
+    if gsl_73_cp >= 128720 and gsl_73_cp <= 128722 then
+      give 2
+    end
+    if gsl_73_cp >= 128725 and gsl_73_cp <= 128727 then
+      give 2
+    end
+    if gsl_73_cp >= 128732 and gsl_73_cp <= 128735 then
+      give 2
+    end
+    if gsl_73_cp >= 128747 and gsl_73_cp <= 128748 then
+      give 2
+    end
+    if gsl_73_cp >= 128756 and gsl_73_cp <= 128764 then
+      give 2
+    end
+    if gsl_73_cp >= 128992 and gsl_73_cp <= 129003 then
+      give 2
+    end
+    if gsl_73_cp == 129008 then
+      give 2
+    end
+    if gsl_73_cp >= 129292 and gsl_73_cp <= 129338 then
+      give 2
+    end
+    if gsl_73_cp >= 129340 and gsl_73_cp <= 129349 then
+      give 2
+    end
+    if gsl_73_cp >= 129351 and gsl_73_cp <= 129535 then
+      give 2
+    end
+    if gsl_73_cp >= 129648 and gsl_73_cp <= 129660 then
+      give 2
+    end
+    if gsl_73_cp >= 129664 and gsl_73_cp <= 129673 then
+      give 2
+    end
+    if gsl_73_cp >= 129679 and gsl_73_cp <= 129734 then
+      give 2
+    end
+    if gsl_73_cp >= 129742 and gsl_73_cp <= 129756 then
+      give 2
+    end
+    if gsl_73_cp >= 129759 and gsl_73_cp <= 129769 then
+      give 2
+    end
+    if gsl_73_cp >= 129776 and gsl_73_cp <= 129784 then
+      give 2
+    end
+    if gsl_73_cp >= 131072 and gsl_73_cp <= 196605 then
+      give 2
+    end
+    if gsl_73_cp >= 196608 and gsl_73_cp <= 262141 then
+      give 2
+    end
+    give 1
   end
 
-  to truncate_text(value, width)
-    let gsl_45_w = clamp_whole(width, 0, 0, max_text_width_value())
-    if gsl_45_w == 0 then
+  to cluster_cell_width(gsl_74_cluster)
+    let gsl_74_n = length of gsl_74_cluster
+    let gsl_74_i = 0
+    let gsl_74_total = 0
+    let gsl_74_has_zwj = no
+    let gsl_74_has_keycap = no
+    let gsl_74_has_emoji = no
+    let gsl_74_has_vs16 = no
+    let gsl_74_emoji_count = 0
+    while gsl_74_i < gsl_74_n
+      let gsl_74_ch = text.slice(gsl_74_cluster, gsl_74_i, 1)
+      let gsl_74_cp = codepoint_from_char(gsl_74_ch)
+      if gsl_74_cp == 8205 then
+        set gsl_74_has_zwj to yes
+      end
+      if gsl_74_cp == 8419 then
+        set gsl_74_has_keycap to yes
+      end
+      if gsl_74_cp == 65039 then
+        set gsl_74_has_vs16 to yes
+      end
+      if is_emoji_zwj_codepoint(gsl_74_cp) then
+        set gsl_74_has_emoji to yes
+        if gsl_74_i == 0 then
+          set gsl_74_emoji_count to gsl_74_emoji_count + 1
+        else
+          let gsl_74_prev_ch = text.slice(gsl_74_cluster, gsl_74_i - 1, 1)
+          let gsl_74_prev_cp = codepoint_from_char(gsl_74_prev_ch)
+          if gsl_74_prev_cp != 8205 and not (gsl_74_prev_cp >= 127995 and gsl_74_prev_cp <= 127999) then
+            set gsl_74_emoji_count to gsl_74_emoji_count + 1
+          end
+        end
+      end
+      set gsl_74_total to gsl_74_total + cell_width_for_codepoint(gsl_74_cp)
+      set gsl_74_i to gsl_74_i + 1
+    end
+    if gsl_74_has_keycap then
+      give 2
+    end
+    if gsl_74_has_zwj and gsl_74_has_emoji then
+      if gsl_74_emoji_count <= max_zwj_emoji_components_value() then
+        give 2
+      end
+      give 2 * gsl_74_emoji_count
+    end
+    if gsl_74_has_vs16 then
+      give 2
+    end
+    give gsl_74_total
+  end
+
+  to cell_width_of_clean_text(gsl_75_clean)
+    if is_printable_ascii_text(gsl_75_clean) then
+      give length of gsl_75_clean
+    end
+    let gsl_75_clusters = text.graphemes(gsl_75_clean)
+    let gsl_75_n = length of gsl_75_clusters
+    let gsl_75_i = 0
+    let gsl_75_total = 0
+    while gsl_75_i < gsl_75_n
+      set gsl_75_total to gsl_75_total + cluster_cell_width(gsl_75_clusters[gsl_75_i])
+      set gsl_75_i to gsl_75_i + 1
+    end
+    give gsl_75_total
+  end
+
+  to cell_width_of_text(gsl_75_value)
+    give cell_width_of_clean_text(sanitize_line(gsl_75_value))
+  end
+
+  to text_width(gsl_64_in)
+    give cell_width_of_clean_text(sanitize_line(gsl_64_in))
+  end
+
+  to truncate_clean_parts(gsl_76_clean, gsl_76_w)
+    if gsl_76_w <= 0 then
+      give {text: "", width: 0}
+    end
+    if is_printable_ascii_text(gsl_76_clean) then
+      let gsl_76_alen = length of gsl_76_clean
+      if gsl_76_alen <= gsl_76_w then
+        give {text: gsl_76_clean, width: gsl_76_alen}
+      end
+      give {text: text.slice(gsl_76_clean, 0, gsl_76_w), width: gsl_76_w}
+    end
+    let gsl_76_clusters = text.graphemes(gsl_76_clean)
+    let gsl_76_keep = []
+    let gsl_76_used = 0
+    let gsl_76_i = 0
+    let gsl_76_n = length of gsl_76_clusters
+    while gsl_76_i < gsl_76_n and gsl_76_used < gsl_76_w
+      let gsl_76_cw = cluster_cell_width(gsl_76_clusters[gsl_76_i])
+      if gsl_76_used + gsl_76_cw > gsl_76_w then
+        break
+      end
+      set gsl_76_keep to push(gsl_76_keep, gsl_76_clusters[gsl_76_i])
+      set gsl_76_used to gsl_76_used + gsl_76_cw
+      set gsl_76_i to gsl_76_i + 1
+    end
+    give {text: join(gsl_76_keep, ""), width: gsl_76_used}
+  end
+
+  to label_char_limit(gsl_76b_width)
+    if gsl_76b_width <= 0 then
+      give 0
+    end
+    let gsl_76b_limit = gsl_76b_width * 4 + 64
+    if gsl_76b_limit > max_sanitize_chars_value() then
+      set gsl_76b_limit to max_sanitize_chars_value()
+    end
+    give gsl_76b_limit
+  end
+
+  to truncate_text(gsl_76_value, gsl_76_width)
+    let gsl_76_w = clamp_whole(gsl_76_width, 0, 0, max_text_width_value())
+    if gsl_76_w == 0 then
       give ""
     end
-    let gsl_45_s = sanitize_line(value)
-    let gsl_45_clusters = text.graphemes(gsl_45_s)
-    let gsl_45_n = length of gsl_45_clusters
-    if gsl_45_n <= gsl_45_w then
-      give gsl_45_s
-    end
-    give join(take(gsl_45_clusters, gsl_45_w), "")
+    let gsl_76_limit = label_char_limit(gsl_76_w)
+    let gsl_76_s = sanitize_limited(gsl_76_value, gsl_76_limit)
+    let gsl_76_parts = truncate_clean_parts(gsl_76_s, gsl_76_w)
+    give gsl_76_parts.text
   end
 
-  to fit_text(value, width)
-    let gsl_46_w = clamp_whole(width, 0, 0, max_text_width_value())
-    if gsl_46_w == 0 then
+  to fit_clean_text(gsl_77b_clean, gsl_77b_width)
+    let gsl_77b_w = clamp_whole(gsl_77b_width, 0, 0, max_text_width_value())
+    if gsl_77b_w == 0 then
       give ""
     end
-    let gsl_46_body = truncate_text(value, gsl_46_w)
-    let gsl_46_used = text.grapheme_count(gsl_46_body)
-    let gsl_46_pad = gsl_46_w - gsl_46_used
-    if gsl_46_pad > 0 then
-      give gsl_46_body + spaces(gsl_46_pad)
+    let gsl_77b_parts = truncate_clean_parts(gsl_77b_clean, gsl_77b_w)
+    let gsl_77b_pad = gsl_77b_w - gsl_77b_parts.width
+    if gsl_77b_pad > 0 then
+      give gsl_77b_parts.text + spaces(gsl_77b_pad)
     end
-    give gsl_46_body
+    give gsl_77b_parts.text
   end
 
-  to marker_text(marker)
-    if not (is_text(marker)) then
+  to fit_text(gsl_77_value, gsl_77_width)
+    let gsl_77_w = clamp_whole(gsl_77_width, 0, 0, max_text_width_value())
+    if gsl_77_w == 0 then
+      give ""
+    end
+    let gsl_77_limit = label_char_limit(gsl_77_w)
+    let gsl_77_clean = sanitize_limited(gsl_77_value, gsl_77_limit)
+    give fit_clean_text(gsl_77_clean, gsl_77_w)
+  end
+
+  to marker_text(gsl_78_marker)
+    if not (is_text(gsl_78_marker)) then
       give "> "
     end
-    let gsl_47_clean = sanitize_line(marker)
-    let gsl_47_clusters = text.graphemes(gsl_47_clean)
-    let gsl_47_n = length of gsl_47_clusters
-    if gsl_47_n == 0 then
+    let gsl_78_clean = sanitize_limited(gsl_78_marker, 64)
+    if length of gsl_78_clean == 0 then
       give "> "
     end
-    if gsl_47_n > 8 then
-      give join(take(gsl_47_clusters, 8), "")
+    let gsl_78_cut = truncate_clean_parts(gsl_78_clean, max_marker_cells_value()).text
+    if length of gsl_78_cut == 0 then
+      give "> "
     end
-    give gsl_47_clean
+    give gsl_78_cut
   end
 
-  to marker_blank(marker)
-    let gsl_48_m = marker_text(marker)
-    give spaces(text.grapheme_count(gsl_48_m))
+  to marker_blank(gsl_79_marker)
+    let gsl_79_m = marker_text(gsl_79_marker)
+    give spaces(cell_width_of_clean_text(gsl_79_m))
   end
 
-  to tui_row(index, label, selected, width, marker)
-    let gsl_49_w = clamp_whole(width, 0, 0, max_text_width_value())
-    if gsl_49_w == 0 then
-      give ""
+  to label_cost(gsl_81b_value, gsl_81b_limit)
+    if gsl_81b_value is nothing then
+      give 0
     end
-    let gsl_49_m = marker_text(marker)
-    let gsl_49_marker_count = text.grapheme_count(gsl_49_m)
-    let gsl_49_prefix = marker_blank(gsl_49_m)
-    if is_number(selected) then
-      if selected == index then
-        set gsl_49_prefix to gsl_49_m
+    if is_text(gsl_81b_value) then
+      if length of gsl_81b_value > gsl_81b_limit then
+        give gsl_81b_limit
+      end
+      give length of gsl_81b_value
+    end
+    if is_number(gsl_81b_value) then
+      let gsl_81b_n = length of to_text(gsl_81b_value)
+      if gsl_81b_n > gsl_81b_limit then
+        give gsl_81b_limit
+      end
+      give gsl_81b_n
+    end
+    if type_of(gsl_81b_value) == "yes/no" then
+      if gsl_81b_limit < 4 then
+        give gsl_81b_limit
+      end
+      give 4
+    end
+    if is_list(gsl_81b_value) or is_record(gsl_81b_value) then
+      give gsl_81b_limit
+    end
+    give 0
+  end
+
+  to sanitize_label_capped(gsl_81c_value, gsl_81c_limit)
+    let gsl_81c_lim = clamp_whole(gsl_81c_limit, 0, 0, max_sanitize_chars_value())
+    let gsl_81c_clean = ""
+    let gsl_81c_cost = 0
+    try
+      set gsl_81c_clean to sanitize_limited(gsl_81c_value, gsl_81c_lim)
+      set gsl_81c_cost to label_cost(gsl_81c_value, gsl_81c_lim)
+    catch gsl_81c_err
+      set gsl_81c_clean to ""
+      set gsl_81c_cost to gsl_81c_lim
+    end
+    give {text: gsl_81c_clean, cost: gsl_81c_cost}
+  end
+
+  to safe_label_capped(gsl_81_label_fn, gsl_81_index, gsl_81_limit)
+    if type_of(gsl_81_label_fn) != "function" then
+      give {text: "", cost: 0}
+    end
+    let gsl_81_lim = clamp_whole(gsl_81_limit, 0, 0, max_sanitize_chars_value())
+    let gsl_81_clean = ""
+    let gsl_81_cost = 0
+    try
+      let gsl_81_out = gsl_81_label_fn(gsl_81_index)
+      set gsl_81_clean to sanitize_limited(gsl_81_out, gsl_81_lim)
+      set gsl_81_cost to label_cost(gsl_81_out, gsl_81_lim)
+    catch gsl_81_err
+      set gsl_81_clean to ""
+      set gsl_81_cost to gsl_81_lim
+    end
+    give {text: gsl_81_clean, cost: gsl_81_cost}
+  end
+
+  to sanitize_row_value_capped(gsl_89_value, gsl_89_width, gsl_89_limit)
+    let gsl_89_lim = clamp_whole(gsl_89_limit, 0, 0, max_sanitize_chars_value())
+    if is_text(gsl_89_value) and gsl_89_width > 0 then
+      let gsl_89_probe_len = gsl_89_width
+      if gsl_89_probe_len > gsl_89_lim then
+        set gsl_89_probe_len to gsl_89_lim
+      end
+      let gsl_89_probe = gsl_89_value
+      if length of gsl_89_value > gsl_89_probe_len then
+        set gsl_89_probe to text.slice(gsl_89_value, 0, gsl_89_probe_len)
+      end
+      if is_printable_ascii_text(gsl_89_probe) then
+        give {text: gsl_89_probe, cost: length of gsl_89_probe}
       end
     end
-    if gsl_49_w <= gsl_49_marker_count then
-      give fit_text(gsl_49_prefix, gsl_49_w)
+    give sanitize_label_capped(gsl_89_value, gsl_89_lim)
+  end
+
+  to safe_row_label_capped(gsl_89_label_fn, gsl_89_index, gsl_89_width, gsl_89_limit)
+    if type_of(gsl_89_label_fn) != "function" then
+      give {text: "", cost: 0}
     end
-    give gsl_49_prefix + fit_text(label, gsl_49_w - gsl_49_marker_count)
+    let gsl_89_lim = clamp_whole(gsl_89_limit, 0, 0, max_sanitize_chars_value())
+    let gsl_89_clean = ""
+    let gsl_89_cost = 0
+    try
+      let gsl_89_out = gsl_89_label_fn(gsl_89_index)
+      let gsl_89_probe_len = 0
+      if is_text(gsl_89_out) and gsl_89_width > 0 then
+        set gsl_89_probe_len to gsl_89_width
+        if gsl_89_probe_len > gsl_89_lim then
+          set gsl_89_probe_len to gsl_89_lim
+        end
+        let gsl_89_probe = gsl_89_out
+        if length of gsl_89_out > gsl_89_probe_len then
+          set gsl_89_probe to text.slice(gsl_89_out, 0, gsl_89_probe_len)
+        end
+        if is_printable_ascii_text(gsl_89_probe) then
+          set gsl_89_clean to gsl_89_probe
+          set gsl_89_cost to length of gsl_89_probe
+        else
+          set gsl_89_clean to sanitize_limited(gsl_89_out, gsl_89_lim)
+          set gsl_89_cost to label_cost(gsl_89_out, gsl_89_lim)
+        end
+      else
+        set gsl_89_clean to sanitize_limited(gsl_89_out, gsl_89_lim)
+        set gsl_89_cost to label_cost(gsl_89_out, gsl_89_lim)
+      end
+    catch gsl_89_err
+      set gsl_89_clean to ""
+      set gsl_89_cost to gsl_89_lim
+    end
+    give {text: gsl_89_clean, cost: gsl_89_cost}
+  end
+
+  to tui_row_clean(gsl_80_index, gsl_80_clean_label, gsl_80_selected, gsl_80_w, gsl_80_m, gsl_80_marker_count)
+    if gsl_80_w <= 0 then
+      give ""
+    end
+    let gsl_80_is_selected = no
+    if is_number(gsl_80_selected) then
+      if gsl_80_selected == gsl_80_index then
+        set gsl_80_is_selected to yes
+      end
+    end
+    if gsl_80_w <= gsl_80_marker_count then
+      let gsl_80_tiny_prefix = spaces(gsl_80_marker_count)
+      if gsl_80_is_selected then
+        set gsl_80_tiny_prefix to gsl_80_m
+      end
+      give fit_clean_text(gsl_80_tiny_prefix, gsl_80_w)
+    end
+    let gsl_80_prefix = spaces(gsl_80_marker_count)
+    if gsl_80_is_selected then
+      set gsl_80_prefix to gsl_80_m
+    end
+    let gsl_80_label_w = gsl_80_w - gsl_80_marker_count
+    if length of gsl_80_clean_label == 0 then
+      give gsl_80_prefix + spaces(gsl_80_label_w)
+    end
+    give gsl_80_prefix + fit_clean_text(gsl_80_clean_label, gsl_80_label_w)
+  end
+
+  to tui_row_budgeted(gsl_88_index, gsl_88_clean_label, gsl_88_selected, gsl_88_w, gsl_88_m, gsl_88_marker_count, gsl_88_budget)
+    let gsl_88_remaining = clamp_whole(gsl_88_budget, 0, 0, max_frame_text_chars_value())
+    if gsl_88_remaining <= 0 or gsl_88_w <= 0 then
+      give {text: "", cost: 0}
+    end
+    let gsl_88_use_w = gsl_88_w
+    if gsl_88_use_w > gsl_88_remaining then
+      set gsl_88_use_w to gsl_88_remaining
+    end
+    let gsl_88_line = tui_row_clean(gsl_88_index, gsl_88_clean_label, gsl_88_selected, gsl_88_use_w, gsl_88_m, gsl_88_marker_count)
+    give {text: gsl_88_line, cost: length of gsl_88_line}
+  end
+
+  to tui_row(gsl_80_index, gsl_80_label, gsl_80_selected, gsl_80_width, gsl_80_marker)
+    let gsl_80_w = clamp_whole(gsl_80_width, 0, 0, max_text_width_value())
+    if gsl_80_w == 0 then
+      give ""
+    end
+    let gsl_80_m = marker_text(gsl_80_marker)
+    let gsl_80_mc = cell_width_of_clean_text(gsl_80_m)
+    let gsl_80_label_w = gsl_80_w - gsl_80_mc
+    let gsl_80_limit = label_char_limit(gsl_80_label_w)
+    let gsl_80_clean = sanitize_label_capped(gsl_80_label, gsl_80_limit).text
+    give tui_row_clean(gsl_80_index, gsl_80_clean, gsl_80_selected, gsl_80_w, gsl_80_m, gsl_80_mc)
+  end
+
+  to safe_label(gsl_81_label_fn, gsl_81_index)
+    give safe_label_capped(gsl_81_label_fn, gsl_81_index, max_sanitize_chars_value()).text
   end
 
   to tui_rows_with(items, state, width, marker)
@@ -692,14 +1976,27 @@ module gui_scroll_list
     if is_list(items) then
       set gsl_50_available to length of items
     end
+    let gsl_50_m = marker_text(marker)
+    let gsl_50_mc = cell_width_of_clean_text(gsl_50_m)
+    let gsl_50_budget = max_frame_text_chars_value()
     let gsl_50_row_offset = 0
     let gsl_50_idx = gsl_50_window.start
     while gsl_50_row_offset < gsl_50_s.height
-      if gsl_50_idx < gsl_50_s.total and gsl_50_idx < gsl_50_available then
-        set gsl_50_rows to push(gsl_50_rows, tui_row(gsl_50_idx, items[gsl_50_idx], gsl_50_s.selected, gsl_50_w, marker))
-      else
-        set gsl_50_rows to push(gsl_50_rows, fit_text("", gsl_50_w))
+      let gsl_50_label = ""
+      if gsl_50_budget > 0 and gsl_50_idx < gsl_50_s.total and gsl_50_idx < gsl_50_available then
+        let gsl_50_limit = label_char_limit(gsl_50_w - gsl_50_mc)
+        if gsl_50_limit > gsl_50_budget then
+          set gsl_50_limit to gsl_50_budget
+        end
+        let gsl_50_res = sanitize_row_value_capped(items[gsl_50_idx], gsl_50_w - gsl_50_mc, gsl_50_limit)
+        set gsl_50_label to gsl_50_res.text
       end
+      let gsl_50_row = tui_row_budgeted(gsl_50_idx, gsl_50_label, gsl_50_s.selected, gsl_50_w, gsl_50_m, gsl_50_mc, gsl_50_budget)
+      set gsl_50_budget to gsl_50_budget - gsl_50_row.cost
+      if gsl_50_budget < 0 then
+        set gsl_50_budget to 0
+      end
+      set gsl_50_rows to push(gsl_50_rows, gsl_50_row.text)
       set gsl_50_idx to gsl_50_idx + 1
       set gsl_50_row_offset to gsl_50_row_offset + 1
     end
@@ -717,14 +2014,27 @@ module gui_scroll_list
     if gsl_52_s.height == 0 then
       give gsl_52_rows
     end
+    let gsl_52_m = marker_text(marker)
+    let gsl_52_mc = cell_width_of_clean_text(gsl_52_m)
+    let gsl_52_budget = max_frame_text_chars_value()
     let gsl_52_row_offset = 0
     let gsl_52_idx = gsl_52_s.scroll_top
     while gsl_52_row_offset < gsl_52_s.height
-      if gsl_52_idx < gsl_52_s.total then
-        set gsl_52_rows to push(gsl_52_rows, tui_row(gsl_52_idx, label_fn(gsl_52_idx), gsl_52_s.selected, gsl_52_w, marker))
-      else
-        set gsl_52_rows to push(gsl_52_rows, fit_text("", gsl_52_w))
+      let gsl_52_label = ""
+      if gsl_52_budget > 0 and gsl_52_idx < gsl_52_s.total then
+        let gsl_52_limit = label_char_limit(gsl_52_w - gsl_52_mc)
+        if gsl_52_limit > gsl_52_budget then
+          set gsl_52_limit to gsl_52_budget
+        end
+        let gsl_52_res = safe_row_label_capped(label_fn, gsl_52_idx, gsl_52_w - gsl_52_mc, gsl_52_limit)
+        set gsl_52_label to gsl_52_res.text
       end
+      let gsl_52_row = tui_row_budgeted(gsl_52_idx, gsl_52_label, gsl_52_s.selected, gsl_52_w, gsl_52_m, gsl_52_mc, gsl_52_budget)
+      set gsl_52_budget to gsl_52_budget - gsl_52_row.cost
+      if gsl_52_budget < 0 then
+        set gsl_52_budget to 0
+      end
+      set gsl_52_rows to push(gsl_52_rows, gsl_52_row.text)
       set gsl_52_idx to gsl_52_idx + 1
       set gsl_52_row_offset to gsl_52_row_offset + 1
     end
@@ -763,13 +2073,40 @@ module gui_scroll_list
   // Framebuffer / WASM command stream
   // ---------------------------------------------------------------------------
 
-  to color_or(value, fallback)
-    if is_text(value) then
-      if text.grapheme_count(value) > 0 then
-        give value
-      end
+  to is_hex_color(gsl_82_value)
+    if not (is_text(gsl_82_value)) then
+      give no
     end
-    give fallback
+    let gsl_82_n = length of gsl_82_value
+    if gsl_82_n != 4 and gsl_82_n != 7 and gsl_82_n != 9 then
+      give no
+    end
+    if text.slice(gsl_82_value, 0, 1) != "#" then
+      give no
+    end
+    let gsl_82_i = 1
+    while gsl_82_i < gsl_82_n
+      let gsl_82_b = bytes.from_text(text.slice(gsl_82_value, gsl_82_i, 1))
+      if length of gsl_82_b != 1 then
+        give no
+      end
+      let gsl_82_cp = gsl_82_b[0]
+      let gsl_82_is_digit = gsl_82_cp >= 48 and gsl_82_cp <= 57
+      let gsl_82_is_upper = gsl_82_cp >= 65 and gsl_82_cp <= 70
+      let gsl_82_is_lower = gsl_82_cp >= 97 and gsl_82_cp <= 102
+      if not (gsl_82_is_digit or gsl_82_is_upper or gsl_82_is_lower) then
+        give no
+      end
+      set gsl_82_i to gsl_82_i + 1
+    end
+    give yes
+  end
+
+  to color_or(gsl_84_value, gsl_84_fallback)
+    if is_hex_color(gsl_84_value) then
+      give gsl_84_value
+    end
+    give gsl_84_fallback
   end
 
   to sanitize_layout(layout)
@@ -810,10 +2147,32 @@ module gui_scroll_list
     let gsl_61_lay = sanitize_layout(layout)
     let gsl_61_frame_w = gsl_61_lay.width
     let gsl_61_frame_h = gsl_61_s.height * gsl_61_s.row_height
+    if gsl_61_frame_h > max_frame_height_value() then
+      set gsl_61_frame_h to max_frame_height_value()
+    end
+    if gsl_61_frame_w > 0 then
+      let gsl_61_pixel_cap = floor(max_frame_pixels_value() / gsl_61_frame_w)
+      if gsl_61_frame_h > gsl_61_pixel_cap then
+        set gsl_61_frame_h to gsl_61_pixel_cap
+      end
+    end
     let gsl_61_commands = []
     let gsl_61_window = visible_range(gsl_61_s)
     if gsl_61_frame_w <= 0 or gsl_61_frame_h <= 0 then
       give {target: target, width: gsl_61_frame_w, height: gsl_61_frame_h, total: gsl_61_s.total, visible_count: gsl_61_window.count, commands: gsl_61_commands}
+    end
+    let gsl_61_rect_h = gsl_61_s.row_height
+    if gsl_61_s.height > 0 then
+      let gsl_61_fit_row_h = floor(gsl_61_frame_h / gsl_61_s.height)
+      if gsl_61_fit_row_h < 1 then
+        set gsl_61_fit_row_h to 1
+      end
+      if gsl_61_rect_h > gsl_61_fit_row_h then
+        set gsl_61_rect_h to gsl_61_fit_row_h
+      end
+    end
+    if gsl_61_rect_h > gsl_61_frame_h then
+      set gsl_61_rect_h to gsl_61_frame_h
     end
     set gsl_61_commands to push(gsl_61_commands, {op: "fill_rect", x: gsl_61_lay.x, y: gsl_61_lay.y, width: gsl_61_frame_w, height: gsl_61_frame_h, color: gsl_61_lay.bg})
     let gsl_61_sb_w = 0
@@ -844,15 +2203,25 @@ module gui_scroll_list
         set gsl_61_available to length of items
       end
     end
+    let gsl_61_marker_count = cell_width_of_clean_text(gsl_61_lay.marker)
+    let gsl_61_budget = max_frame_text_chars_value()
     let gsl_61_i = gsl_61_window_render.start
     while gsl_61_i < gsl_61_window_render.stop
-      let gsl_61_label = ""
-      if use_items then
-        if gsl_61_i < gsl_61_available then
-          set gsl_61_label to items[gsl_61_i]
+      let gsl_61_clean_label = ""
+      if gsl_61_text_w > 0 and gsl_61_budget > 0 then
+        let gsl_61_limit = label_char_limit(gsl_61_text_w - gsl_61_marker_count)
+        if gsl_61_limit > gsl_61_budget then
+          set gsl_61_limit to gsl_61_budget
         end
-      else
-        set gsl_61_label to label_fn(gsl_61_i)
+        if use_items then
+          if gsl_61_i < gsl_61_available then
+            let gsl_61_res = sanitize_row_value_capped(items[gsl_61_i], gsl_61_text_w - gsl_61_marker_count, gsl_61_limit)
+            set gsl_61_clean_label to gsl_61_res.text
+          end
+        else
+          let gsl_61_res = safe_row_label_capped(label_fn, gsl_61_i, gsl_61_text_w - gsl_61_marker_count, gsl_61_limit)
+          set gsl_61_clean_label to gsl_61_res.text
+        end
       end
       let gsl_61_is_selected = no
       if is_number(gsl_61_s.selected) then
@@ -869,14 +2238,18 @@ module gui_scroll_list
         set gsl_61_row_color to gsl_61_lay.selected_bg
         set gsl_61_text_color to gsl_61_lay.selected_fg
       end
-      let gsl_61_py = gsl_61_lay.y + (gsl_61_i - gsl_61_s.scroll_top) * gsl_61_s.row_height
+      let gsl_61_py = gsl_61_lay.y + (gsl_61_i - gsl_61_s.scroll_top) * gsl_61_rect_h
       if gsl_61_row_w > 0 then
-        set gsl_61_commands to push(gsl_61_commands, {op: "fill_rect", x: gsl_61_lay.x, y: gsl_61_py, width: gsl_61_row_w, height: gsl_61_s.row_height, color: gsl_61_row_color})
+        set gsl_61_commands to push(gsl_61_commands, {op: "fill_rect", x: gsl_61_lay.x, y: gsl_61_py, width: gsl_61_row_w, height: gsl_61_rect_h, color: gsl_61_row_color})
       end
       if gsl_61_text_w > 0 then
-        let gsl_61_line = tui_row(gsl_61_i, gsl_61_label, gsl_61_s.selected, gsl_61_text_w, gsl_61_lay.marker)
-        if text.grapheme_count(gsl_61_line) > 0 then
-          set gsl_61_commands to push(gsl_61_commands, {op: "draw_text", x: gsl_61_lay.x + gsl_61_lay.padding, y: gsl_61_py, width: gsl_61_text_w, height: gsl_61_s.row_height, text: gsl_61_line, color: gsl_61_text_color})
+        let gsl_61_row = tui_row_budgeted(gsl_61_i, gsl_61_clean_label, gsl_61_s.selected, gsl_61_text_w, gsl_61_lay.marker, gsl_61_marker_count, gsl_61_budget)
+        set gsl_61_budget to gsl_61_budget - gsl_61_row.cost
+        if gsl_61_budget < 0 then
+          set gsl_61_budget to 0
+        end
+        if length of gsl_61_row.text > 0 then
+          set gsl_61_commands to push(gsl_61_commands, {op: "draw_text", x: gsl_61_lay.x + gsl_61_lay.padding, y: gsl_61_py, width: gsl_61_text_w, height: gsl_61_rect_h, text: gsl_61_row.text, color: gsl_61_text_color})
         end
       end
       set gsl_61_i to gsl_61_i + 1
@@ -887,14 +2260,39 @@ module gui_scroll_list
       if gsl_61_bar.needed then
         let gsl_61_bar_x = gsl_61_lay.x + gsl_61_frame_w - gsl_61_sb_w
         set gsl_61_commands to push(gsl_61_commands, {op: "fill_rect", x: gsl_61_bar_x, y: gsl_61_lay.y, width: gsl_61_sb_w, height: gsl_61_frame_h, color: gsl_61_lay.track})
-        let gsl_61_thumb_y = gsl_61_lay.y + gsl_61_bar.thumb_start * gsl_61_s.row_height
-        let gsl_61_thumb_h = gsl_61_bar.thumb_size * gsl_61_s.row_height
+        let gsl_61_thumb_h = 1
+        if gsl_61_bar.track > 0 then
+          set gsl_61_thumb_h to floor((gsl_61_frame_h * gsl_61_bar.thumb_size) / gsl_61_bar.track)
+        end
+        if gsl_61_thumb_h < 1 then
+          set gsl_61_thumb_h to 1
+        end
+        if gsl_61_thumb_h > gsl_61_frame_h then
+          set gsl_61_thumb_h to gsl_61_frame_h
+        end
+        let gsl_61_travel = gsl_61_frame_h - gsl_61_thumb_h
+        let gsl_61_thumb_denom = gsl_61_bar.track - gsl_61_bar.thumb_size
+        let gsl_61_thumb_start_px = 0
+        if gsl_61_thumb_denom > 0 then
+          set gsl_61_thumb_start_px to floor((gsl_61_travel * gsl_61_bar.thumb_start) / gsl_61_thumb_denom)
+        end
+        if gsl_61_thumb_start_px < 0 then
+          set gsl_61_thumb_start_px to 0
+        end
+        if gsl_61_thumb_start_px > gsl_61_travel then
+          set gsl_61_thumb_start_px to gsl_61_travel
+        end
+        let gsl_61_thumb_y = gsl_61_lay.y + gsl_61_thumb_start_px
+        let gsl_61_frame_bottom = gsl_61_lay.y + gsl_61_frame_h
+        if gsl_61_thumb_h > gsl_61_frame_h then
+          set gsl_61_thumb_h to gsl_61_frame_h
+        end
+        if gsl_61_thumb_y + gsl_61_thumb_h > gsl_61_frame_bottom then
+          set gsl_61_thumb_y to gsl_61_frame_bottom - gsl_61_thumb_h
+        end
         if gsl_61_thumb_y < gsl_61_lay.y then
           set gsl_61_thumb_y to gsl_61_lay.y
-        end
-        let gsl_61_frame_bottom = gsl_61_lay.y + gsl_61_frame_h
-        if gsl_61_thumb_y + gsl_61_thumb_h > gsl_61_frame_bottom then
-          set gsl_61_thumb_h to gsl_61_frame_bottom - gsl_61_thumb_y
+          set gsl_61_thumb_h to gsl_61_frame_h
         end
         if gsl_61_thumb_h > 0 then
           set gsl_61_commands to push(gsl_61_commands, {op: "fill_rect", x: gsl_61_bar_x, y: gsl_61_thumb_y, width: gsl_61_sb_w, height: gsl_61_thumb_h, color: gsl_61_lay.thumb})
