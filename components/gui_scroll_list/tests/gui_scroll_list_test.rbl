@@ -428,7 +428,7 @@ test "safe_text and spacing helpers"
   expect sl.safe_text(42) to be "42"
   expect sl.safe_text("x") to be "x"
   expect sl.safe_text([1, 2]) to be "[1, 2]"
-  expect sl.safe_text({a: 1}) to be "{a: 1}"
+  expect sl.safe_text({a: 1}) to be ""
   let fn = to(x)
     give x
   end
@@ -571,11 +571,22 @@ test "framebuffer overscan clipping and bounds"
   let s = sl.with_overscan(sl.scroll_to(sl.new_viewport(100, 4), 10), 2)
   let frame = sl.render_rbos_fb([], s, {width: 20})
   expect frame.visible_count to be 4
-  expect (length of frame.commands) to be 21
+  expect (length of frame.commands) to be 13
   expect frame.commands[2].op to be "fill_rect"
-  expect frame.commands[2].y to be -2
-  expect frame.commands[18].op to be "pop_clip"
-  expect frame.commands[19].x to be 14
+  expect frame.commands[2].y to be 0
+  expect frame.commands[10].op to be "pop_clip"
+  expect frame.commands[11].x to be 14
+  let bottom = sl.with_overscan(sl.new_viewport(100, 4), 2)
+  let bottom_frame = sl.render_rbos_fb(["a", "b"], bottom, {width: 20})
+  expect bottom_frame.visible_count to be 4
+  let bj = 0
+  while bj < length of bottom_frame.commands
+    let bcmd = bottom_frame.commands[bj]
+    if bcmd.op == "fill_rect" or bcmd.op == "draw_text" then
+      expect (bcmd.height > 0) to be yes
+    end
+    set bj to bj + 1
+  end
   let top = sl.render_rbos_fb(["a", "b"], sl.with_overscan(sl.new_viewport(2, 2), 5), {width: 20})
   expect sl.render_range(sl.with_overscan(sl.new_viewport(2, 2), 5)).start to be 0
   expect sl.render_range(sl.with_overscan(sl.new_viewport(2, 2), 5)).stop to be 2
@@ -882,6 +893,90 @@ test "sanitization strips terminal and unicode injection sequences"
   expect sl.marker_blank("* ") to be "  "
 end
 
+test "ESC intermediates and malformed OSC/DCS terminate safely"
+  import gui_scroll_list as sl
+  expect sl.sanitize_line("\u001b(Bx") to be "x"
+  expect sl.sanitize_line("\u001b#8x") to be "x"
+  expect sl.sanitize_line("\u001b%Gx") to be "x"
+  expect sl.sanitize_line("a\u001b)0b") to be "ab"
+  expect sl.sanitize_line("\u001b]0;t\u001b[31mhi") to be ""
+  expect sl.sanitize_line("\u001b]0;t\u001b[31mhi\u001b\\after") to be "after"
+  expect sl.sanitize_line("\u001b]0;t\u001bXpayload\u0007after") to be "after"
+  expect sl.sanitize_line("\u009d0;t\u001b[31mhi\u009cafter") to be "after"
+  expect sl.sanitize_line("\u001bPhidden\u001b[31m\u001b\\after") to be "after"
+  expect sl.sanitize_line("\u0090hidden\u001b[31m\u009cafter") to be "after"
+  expect sl.sanitize_line("\u001bPno-terminator") to be ""
+  expect sl.sanitize_line("\u009d0;unterminated") to be ""
+end
+
+test "adversarial combining clusters are bounded and linear"
+  import gui_scroll_list as sl
+  let marks = "\u0301"
+  let i = 0
+  while i < 14
+    set marks to marks + marks
+    set i to i + 1
+  end
+  let evil = "a" + marks
+  expect (length of evil > 16384) to be yes
+  let clean = sl.sanitize_line(evil)
+  expect (length of clean <= 64) to be yes
+  expect sl.text_width(clean) to be 1
+  let cut = sl.truncate_text(evil, 8)
+  expect (length of cut <= 64) to be yes
+  expect sl.text_width(cut) to be 1
+  expect sl.text_width(sl.fit_text(evil, 8)) to be 8
+  let marker = "a" + marks
+  expect (length of sl.marker_text(marker) <= 8) to be yes
+  expect sl.marker_blank(marker) to be " "
+  let plain = sl.tui_row(0, "x", nothing, 8, marker)
+  let selected = sl.tui_row(0, "x", 0, 8, marker)
+  expect sl.text_width(plain) to be 8
+  expect sl.text_width(selected) to be 8
+  expect (length of selected <= 16) to be yes
+  expect (length of plain <= 9) to be yes
+end
+
+test "dropped controls cannot reset the combining mark budget"
+  import gui_scroll_list as sl
+  let marks = "\u0301"
+  let i = 0
+  while i < 5
+    set marks to marks + marks
+    set i to i + 1
+  end
+  expect (length of marks) to be 32
+  let payload = "a"
+  set i to 0
+  while i < 6
+    set payload to payload + marks + "\u0000"
+    set i to i + 1
+  end
+  let clean = sl.sanitize_line(payload)
+  expect (length of clean) to be 33
+  expect sl.text_width(clean) to be 1
+  expect sl.sanitize_line(clean) to be clean
+  expect (length of sl.truncate_text(payload, 8) <= 33) to be yes
+  expect (sl.text_width(sl.fit_text(payload, 8)) <= 8) to be yes
+end
+
+test "long dropped-control prefixes do not hide visible text"
+  import gui_scroll_list as sl
+  let ctrl = "\u0000"
+  let i = 0
+  while i < 15
+    set ctrl to ctrl + ctrl
+    set i to i + 1
+  end
+  expect (length of ctrl > 16384) to be yes
+  let raw = ctrl + "visible"
+  expect sl.sanitize_line(raw) to be "visible"
+  expect sl.truncate_text(raw, 7) to be "visible"
+  expect sl.fit_text(raw, 7) to be "visible"
+  expect sl.text_width(raw) to be 7
+  expect sl.tui_row(0, raw, nothing, 9, "> ") to be "  visible"
+end
+
 test "virtual callbacks tolerate non-callable and throwing functions"
   import gui_scroll_list as sl
   let s = sl.new_viewport(5, 2)
@@ -1018,7 +1113,7 @@ test "safe_text sanitizes controls and bounds container coercion"
   expect sl.safe_text("\u001b]0;title\u0007x") to be "x"
   expect sl.safe_text("a\u0000\u0008b") to be "ab"
   expect sl.safe_text([1, 2]) to be "[1, 2]"
-  expect sl.safe_text({a: 1}) to be "{a: 1}"
+  expect sl.safe_text({a: 1}) to be ""
   let huge = []
   let i = 0
   while i < 200
@@ -1063,6 +1158,7 @@ test "aggregate frame text budget bounds pathological labels"
   let first_text = ""
   let last_text = ""
   let frame_text_chars = 0
+  let frame_texts = 0
   let j = 0
   while j < length of frame.commands
     if frame.commands[j].op == "draw_text" then
@@ -1071,15 +1167,17 @@ test "aggregate frame text budget bounds pathological labels"
       end
       set last_text to frame.commands[j].text
       set frame_text_chars to frame_text_chars + length of frame.commands[j].text
+      set frame_texts to frame_texts + 1
     end
     set j to j + 1
   end
-  expect (length of first_text) to be 4084
-  expect (first_text == sl.spaces(4084)) to be no
+  expect frame_texts to be 1000
+  expect (length of first_text) to be 262
+  expect (first_text == sl.spaces(262)) to be no
   expect (frame_text_chars <= 262144) to be yes
-  expect frame_text_chars to be 262144
-  expect (length of last_text) to be 768
-  expect (last_text == sl.spaces(768)) to be no
+  expect (frame_text_chars > 0) to be yes
+  expect (length of last_text) to be 262
+  expect (last_text == sl.spaces(262)) to be no
   let rows = sl.tui_rows_virtual(s, 4096, to(idx)
     give long
   end)
@@ -1087,15 +1185,50 @@ test "aggregate frame text budget bounds pathological labels"
   let row_chars = 0
   let k = 0
   while k < length of rows
+    expect (length of rows[k] > 0) to be yes
     set row_chars to row_chars + length of rows[k]
     set k to k + 1
   end
   expect (row_chars <= 262144) to be yes
-  expect row_chars to be 262144
-  expect (length of rows[63]) to be 4096
-  expect (rows[63] == sl.spaces(4096)) to be no
-  expect rows[64] to be ""
-  expect rows[999] to be ""
+  expect (row_chars > 0) to be yes
+  expect (length of rows[63]) to be 262
+  expect (rows[63] == sl.spaces(262)) to be no
+  expect (length of rows[999]) to be 262
+  expect (rows[999] == sl.spaces(262)) to be no
+end
+
+test "non-ASCII labels do not amplify away later rows"
+  import gui_scroll_list as sl
+  let label = "中"
+  let i = 0
+  while i < 14
+    set label to label + label
+    set i to i + 1
+  end
+  expect (length of label) to be 16384
+  let s = sl.new_viewport(100000, 1000)
+  let frame = sl.render_wasm_virtual(s, {width: 4096}, to(idx)
+    give label
+  end)
+  let draw_texts = 0
+  let texts_chars = 0
+  let j = 0
+  while j < length of frame.commands
+    if frame.commands[j].op == "draw_text" then
+      expect (length of frame.commands[j].text > 0) to be yes
+      set draw_texts to draw_texts + 1
+      set texts_chars to texts_chars + length of frame.commands[j].text
+    end
+    set j to j + 1
+  end
+  expect draw_texts to be 1000
+  expect (texts_chars <= 262144) to be yes
+  let rows = sl.tui_rows_virtual(s, 4096, to(idx)
+    give label
+  end)
+  expect (length of rows) to be 1000
+  expect (length of rows[0] > 0) to be yes
+  expect (length of rows[999] > 0) to be yes
 end
 
 test "ZWJ and keycap graphemes use single emoji cell width"
@@ -1203,7 +1336,7 @@ test "hostile ZWJ chains cannot amplify narrow rows"
   expect (length of row <= 20) to be yes
 end
 
-test "record keys are bounded before text coercion"
+test "records are quarantined and scalar containers enforce exact limits"
   import gui_scroll_list as sl
   let huge_key = "k"
   let i = 0
@@ -1233,7 +1366,43 @@ test "record keys are bounded before text coercion"
   let many_rec = collections.namedtuple(many_names, many_vals)
   expect sl.safe_text(many_rec) to be ""
   let ok_rec = collections.namedtuple(["a", "b"], [1, 2])
-  expect sl.safe_text(ok_rec) to be "{a: 1, b: 2}"
+  expect sl.safe_text(ok_rec) to be ""
+  expect sl.sanitize_line(ok_rec) to be ""
+  // Observable scalar-list boundaries for the shared container budget.
+  let list32 = []
+  set i to 0
+  while i < 32
+    set list32 to push(list32, "x")
+    set i to i + 1
+  end
+  expect (length of sl.safe_text(list32) > 0) to be yes
+  let list33 = push(list32, "x")
+  expect sl.safe_text(list33) to be ""
+  let unit = "a"
+  set i to 0
+  while i < 4
+    set unit to unit + unit
+    set i to i + 1
+  end
+  expect (length of unit) to be 16
+  let at512 = []
+  set i to 0
+  while i < 32
+    set at512 to push(at512, unit)
+    set i to i + 1
+  end
+  let at512_text = sl.safe_text(at512)
+  expect (length of at512_text > 0) to be yes
+  expect (length of at512_text) to be 576
+  let over512 = []
+  set i to 0
+  while i < 31
+    set over512 to push(over512, unit)
+    set i to i + 1
+  end
+  set over512 to push(over512, unit + "a")
+  expect sl.safe_text(over512) to be ""
+  expect sl.safe_text([[1]]) to be ""
 end
 
 test "numeric extremes are clamped without non-finite states"
@@ -1316,7 +1485,7 @@ test "capped frame geometry keeps every rendered row visible and scrollbar align
   expect (thumb.y + thumb.height <= 20 + mid_frame.height) to be yes
 end
 
-test "large records are rejected without materializing values"
+test "large and boundary-sized records are quarantined without materializing values"
   import gui_scroll_list as sl
   let names = []
   let vals = []
@@ -1332,8 +1501,51 @@ test "large records are rejected without materializing values"
   expect sl.text_width(huge_rec) to be 0
   expect sl.truncate_text(huge_rec, 8) to be ""
   expect sl.fit_text(huge_rec, 4) to be "    "
+  let bigger_names = []
+  let bigger_vals = []
+  let j = 0
+  while j < 2048
+    set bigger_names to push(bigger_names, "field" + to_text(j))
+    set bigger_vals to push(bigger_vals, j)
+    set j to j + 1
+  end
+  let bigger_rec = collections.namedtuple(bigger_names, bigger_vals)
+  expect sl.safe_text(bigger_rec) to be ""
+  expect sl.text_width(bigger_rec) to be 0
+  let boundary_names = []
+  let boundary_vals = []
+  let k = 0
+  while k < 32
+    set boundary_names to push(boundary_names, "f" + to_text(k))
+    set boundary_vals to push(boundary_vals, k)
+    set k to k + 1
+  end
+  let boundary_rec = collections.namedtuple(boundary_names, boundary_vals)
+  expect sl.safe_text(boundary_rec) to be ""
+  let over_names = []
+  let over_vals = []
+  let m = 0
+  while m < 33
+    set over_names to push(over_names, "f" + to_text(m))
+    set over_vals to push(over_vals, m)
+    set m to m + 1
+  end
+  let over_rec = collections.namedtuple(over_names, over_vals)
+  expect sl.safe_text(over_rec) to be ""
   let ok_rec = collections.namedtuple(["a", "b"], [1, 2])
-  expect sl.safe_text(ok_rec) to be "{a: 1, b: 2}"
+  expect sl.safe_text(ok_rec) to be ""
+  expect sl.text_width(ok_rec) to be 0
+  expect sl.truncate_text(ok_rec, 8) to be ""
+  expect sl.fit_text(ok_rec, 4) to be "    "
+  // Lists are observable at item-count and total-character boundaries.
+  let thirty_two = []
+  set i to 0
+  while i < 32
+    set thirty_two to push(thirty_two, "x")
+    set i to i + 1
+  end
+  expect (length of sl.safe_text(thirty_two) > 0) to be yes
+  expect sl.safe_text(push(thirty_two, "x")) to be ""
 end
 
 test "wide script blocks count and truncate as two cells"
@@ -1341,7 +1553,7 @@ test "wide script blocks count and truncate as two cells"
   let tangut = "𗀀"
   let tangut_component = "𘠀"
   let khitan = "𘬀"
-  let kana_supp = "𛄀"
+  let kana_supp = "𛀀"
   let kana_ext = "𛄀"
   let nushu = "𛅰"
   let nushu_end = "𛋻"
@@ -1426,6 +1638,26 @@ test "malformed UTF-8 byte repair drops only invalid sequences"
   expect sl.clean_utf8_bytes([65, 194, 162, 66]) to be "A¢B"
   expect sl.clean_utf8_bytes(bytes.from_text("ok")) to be "ok"
   expect sl.clean_utf8_bytes("not bytes") to be ""
+  expect sl.clean_utf8_bytes([-1]) to be ""
+  expect sl.clean_utf8_bytes([65, 65.5, 66]) to be ""
+  expect sl.clean_utf8_bytes([65, "x", 66]) to be ""
+  expect sl.clean_utf8_bytes([65, 256, 66]) to be ""
+  let oversized = []
+  let i = 0
+  while i < 16385
+    set oversized to push(oversized, 65)
+    set i to i + 1
+  end
+  expect sl.clean_utf8_bytes(oversized) to be ""
+  expect sl.clean_utf8_bytes([65, 66]) to be "AB"
+end
+
+test "clean_utf8_bytes sanitizes terminal and bidi controls after repair"
+  import gui_scroll_list as sl
+  expect sl.clean_utf8_bytes(bytes.from_text("a\u001b[31mred")) to be "ared"
+  expect sl.clean_utf8_bytes(bytes.from_text("a\u009b31mred")) to be "ared"
+  expect sl.clean_utf8_bytes(bytes.from_text("a\u009d0;t\u009cx")) to be "ax"
+  expect sl.clean_utf8_bytes(bytes.from_text("a\u202eb\u200dc\u0000d")) to be "abcd"
 end
 
 test "non-finite fallbacks are enforced for whole and step clamps"
@@ -1454,5 +1686,669 @@ test "malformed UTF-8 bytes and replacement characters are rejected"
     set threw to yes
   end
   expect threw to be yes
+end
+
+
+test "complete Unicode combining and wide tables with standalone VS16/keycap"
+  import gui_scroll_list as sl
+  expect sl.text_width("a\u0591") to be 1
+  expect sl.text_width("\u0591") to be 0
+  expect sl.text_width("a\u064b") to be 1
+  expect sl.text_width("a\u093c") to be 1
+  expect sl.text_width("\u0915\u094d") to be 1
+  expect sl.text_width("a\u0483") to be 1
+  expect sl.text_width("\uff01") to be 2
+  expect sl.text_width("\u3000") to be 2
+  expect sl.text_width("\ufe0f") to be 0
+  expect sl.text_width("\u20e3") to be 0
+  expect sl.text_width("a\ufe0f") to be 1
+  expect sl.fit_text("a\ufe0f", 1) to be "a\ufe0f"
+  expect sl.text_width("\u2764\ufe0f") to be 2
+  expect sl.text_width("1\ufe0f\u20e3") to be 2
+end
+
+test "zero-width markers fall back to the default selection marker"
+  import gui_scroll_list as sl
+  expect sl.marker_text("\u0301") to be "> "
+  expect sl.marker_blank("\u0301") to be "  "
+  expect sl.marker_text("\ufe0f") to be "> "
+  expect sl.marker_blank("\ufe0f") to be "  "
+  let s = sl.select(sl.new_viewport(1, 1), 0)
+  expect sl.tui_row(0, "x", 0, 4, "\u0301") to be "> x "
+end
+
+test "capped framebuffer rows cover the full frame height without gaps"
+  import gui_scroll_list as sl
+  let tall = sl.with_row_height(sl.new_viewport(1000, 1000), 100000)
+  let frame = sl.render_wasm([], tall, {width: 320, y: 5})
+  expect frame.height to be 16384
+  expect frame.visible_count to be 1000
+  let expected_y = 5
+  let rows = 0
+  let j = 1
+  while j < length of frame.commands
+    let cmd = frame.commands[j]
+    if cmd.op == "pop_clip" then
+      break
+    end
+    if cmd.op == "fill_rect" and cmd.height < frame.height then
+      expect cmd.y to be expected_y
+      set expected_y to expected_y + cmd.height
+      set rows to rows + 1
+    end
+    set j to j + 1
+  end
+  expect rows to be 1000
+  expect expected_y to be 5 + frame.height
+end
+
+test "nonfinite and malformed boundary inputs fall back safely"
+  import gui_scroll_list as sl
+  let s = sl.new_viewport(10, 4)
+  expect sl.clean_utf8_bytes([65, 1e308, 66]) to be ""
+  expect sl.clean_utf8_bytes([65, -1e308, 66]) to be ""
+  expect sl.clean_utf8_bytes([65, 1.5, 66]) to be ""
+  expect sl.clean_utf8_bytes([65, -1, 66]) to be ""
+  expect sl.clean_utf8_bytes([65, "Infinity", 66]) to be ""
+  expect sl.clean_utf8_bytes([65, "NaN", 66]) to be ""
+  expect (sl.index_at_y(s, 1e308) is nothing) to be yes
+  expect (sl.index_at_y(s, -1e308) is nothing) to be yes
+  expect (sl.y_for_index(s, 1e308) is nothing) to be yes
+  expect sl.item_at(["a"], 1e308).found to be no
+  let coerced = sl.clamp_state({total: "Infinity", height: "NaN", scroll_top: "-Infinity", selected: "NaN", overscan: 1e308, row_height: "Infinity"})
+  expect coerced.total to be 0
+  expect coerced.height to be 0
+  expect coerced.scroll_top to be 0
+  expect (coerced.selected is nothing) to be yes
+  expect coerced.overscan to be 100
+  expect coerced.row_height to be 1
+  let lay = sl.sanitize_layout({x: "Infinity", y: "NaN", width: "Infinity", padding: -1e308, gap: 1e308, scrollbar_width: "NaN", marker: "* "})
+  expect lay.x to be 0
+  expect lay.y to be 0
+  expect lay.width to be 320
+  expect lay.padding to be 0
+  expect lay.gap to be 64
+  expect lay.scrollbar_width to be 6
+  expect lay.marker to be "* "
+  expect sl.truncate_text("abc", 1e308) to be "abc"
+end
+
+test "Unicode format-control deny table covers spoofing and reordering controls"
+  import gui_scroll_list as sl
+  expect sl.sanitize_line("a\u180eb") to be "ab"
+  expect sl.sanitize_line("a\ufff9b") to be "ab"
+  expect sl.sanitize_line("a\ufffab") to be "ab"
+  expect sl.sanitize_line("a\ufffbb") to be "ab"
+  expect sl.sanitize_line("a𓐰b") to be "ab"  // U+13430
+  expect sl.sanitize_line("a𓐱b") to be "ab"  // U+13431
+  expect sl.sanitize_line("a𓐲b") to be "ab"  // U+13432
+  expect sl.sanitize_line("a𓐳b") to be "ab"  // U+13433
+  expect sl.sanitize_line("a𓐴b") to be "ab"  // U+13434
+  expect sl.sanitize_line("a𓐵b") to be "ab"  // U+13435
+  expect sl.sanitize_line("a𓐶b") to be "ab"  // U+13436
+  expect sl.sanitize_line("a𓐷b") to be "ab"  // U+13437
+  expect sl.sanitize_line("a𓐸b") to be "ab"  // U+13438
+  expect sl.sanitize_line("a𓐹b") to be "ab"  // U+13439
+  expect sl.sanitize_line("a𓐺b") to be "ab"  // U+1343A
+  expect sl.sanitize_line("a𓐻b") to be "ab"  // U+1343B
+  expect sl.sanitize_line("a𓐼b") to be "ab"  // U+1343C
+  expect sl.sanitize_line("a𓐽b") to be "ab"  // U+1343D
+  expect sl.sanitize_line("a𓐾b") to be "ab"  // U+1343E
+  expect sl.sanitize_line("a𓐿b") to be "ab"  // U+1343F
+  expect sl.sanitize_line("a𛲠b") to be "ab"  // U+1BCA0
+  expect sl.sanitize_line("a𛲡b") to be "ab"  // U+1BCA1
+  expect sl.sanitize_line("a𛲢b") to be "ab"  // U+1BCA2
+  expect sl.sanitize_line("a𛲣b") to be "ab"  // U+1BCA3
+  expect sl.sanitize_line("a𝅳b") to be "ab"  // U+1D173
+  expect sl.sanitize_line("a𝅴b") to be "ab"  // U+1D174
+  expect sl.sanitize_line("a𝅵b") to be "ab"  // U+1D175
+  expect sl.sanitize_line("a𝅶b") to be "ab"  // U+1D176
+  expect sl.sanitize_line("a𝅷b") to be "ab"  // U+1D177
+  expect sl.sanitize_line("a𝅸b") to be "ab"  // U+1D178
+  expect sl.sanitize_line("a𝅹b") to be "ab"  // U+1D179
+  expect sl.sanitize_line("a𝅺b") to be "ab"  // U+1D17A
+  expect sl.sanitize_line("a𑂽b") to be "ab"  // U+110BD
+  expect sl.sanitize_line("a𑃍b") to be "ab"  // U+110CD
+  expect sl.sanitize_line("a\u180db") to be "a\u180db"
+  expect sl.sanitize_line("a\u180fb") to be "a\u180fb"
+  expect sl.sanitize_line("a\ufff8b") to be "a\ufff8b"
+  expect sl.sanitize_line("a\ufffcb") to be "a\ufffcb"
+  expect sl.sanitize_line("a𓐯b") to be "a𓐯b"  // U+1342F
+  expect sl.sanitize_line("a𓑀b") to be "a𓑀b"  // U+13440
+  expect sl.sanitize_line("a𛲟b") to be "a𛲟b"  // U+1BC9F
+  expect sl.sanitize_line("a𛲤b") to be "a𛲤b"  // U+1BCA4
+  expect sl.sanitize_line("a𝅲b") to be "a𝅲b"  // U+1D172
+  expect sl.sanitize_line("a𝅻b") to be "a𝅻b"  // U+1D17B
+  expect sl.sanitize_line("a𑂼b") to be "a𑂼b"  // U+110BC
+  expect sl.sanitize_line("a𑂾b") to be "a𑂾b"  // U+110BE
+  expect sl.sanitize_line("a𑃌b") to be "a𑃌b"  // U+110CC
+  expect sl.sanitize_line("a𑃎b") to be "a𑃎b"  // U+110CE
+end
+
+test "combining mark table ranges are deduplicated at exact boundaries"
+  import gui_scroll_list as sl
+  let inside = ["\u1dc0", "\u1dff", "\u20d0", "\u20f0", "\u20ff", "\ufe00", "\ufe0f", "\ufe20", "\ufe2f", "\u1aa7", "\u1b44", "\u093a", "\u0957", "\u0bc6", "\u0bcd", "\u0300", "\u036f"]
+  let i = 0
+  while i < length of inside
+    let c = inside[i]
+    let s = "a"
+    let j = 0
+    while j < 40
+      set s to s + c
+      set j to j + 1
+    end
+    // Mark classification triggers the max_combining_marks_value() cap (a + 32).
+    expect (length of sl.sanitize_line(s)) to be 33
+    set i to i + 1
+  end
+  let outside = ["\u1dbf", "\u1e00", "\u20cf", "\u2100", "\ufdff", "\ufe10", "\ufe1f", "\ufe30", "\u1aa6", "\u1b45", "\u0939", "\u0958", "\u0bc5", "\u0bce", "\u02ff", "\u0370"]
+  set i to 0
+  while i < length of outside
+    let c = outside[i]
+    let s = "a"
+    let j = 0
+    while j < 40
+      set s to s + c
+      set j to j + 1
+    end
+    expect (length of sl.sanitize_line(s)) to be 41
+    set i to i + 1
+  end
+end
+
+test "leading zero-width-only label clusters are dropped"
+  import gui_scroll_list as sl
+  let only = "\u0301\u0302\u0303"
+  expect sl.truncate_text(only, 8) to be ""
+  expect sl.fit_text(only, 8) to be sl.spaces(8)
+  expect sl.tui_row(0, only, nothing, 8, "> ") to be "        "
+  expect sl.tui_row(0, only, 0, 8, "> ") to be ">       "
+  let leading = only + only
+  expect sl.truncate_text(leading + "x", 8) to be "x"
+  expect sl.tui_row(0, leading + "x", nothing, 8, "> ") to be "  x     "
+  let marker = "\u0301" + "\u0302"
+  expect sl.marker_text(marker) to be "> "
+  expect sl.marker_blank(marker) to be "  "
+end
+
+test "grapheme-aware label budgets fill dense clusters at max width"
+  import gui_scroll_list as sl
+  let family = "👨\u200d👨\u200d👨\u200d👨\u200d👨"
+  expect sl.text_width(family) to be 2
+  let dense = family
+  let i = 0
+  while i < 11
+    set dense to dense + dense
+    set i to i + 1
+  end
+  expect (length of dense) to be 18432
+  expect sl.fit_text(dense, 4096) to be dense
+  let cluster = "a\u0301\u0302\u0303\u0304\u0305\u0306\u0307\u0308\u0309\u030a\u030b\u030c\u030d\u030e\u030f\u0310\u0311\u0312\u0313\u0314\u0315\u0316\u0317\u0318\u0319\u031a\u031b\u031c\u031d\u031e\u031f\u0320"
+  expect sl.text_width(cluster) to be 1
+  let combining = cluster
+  set i to 0
+  while i < 6
+    set combining to combining + combining
+    set i to i + 1
+  end
+  expect (length of combining) to be 2112
+  expect sl.fit_text(combining, 64) to be combining
+end
+
+test "scalar container character budgets use exact observable boundaries"
+  import gui_scroll_list as sl
+  let unit = "b"
+  let i = 0
+  while i < 4
+    set unit to unit + unit
+    set i to i + 1
+  end
+  expect (length of unit) to be 16
+  let exact = []
+  set i to 0
+  while i < 32
+    set exact to push(exact, unit)
+    set i to i + 1
+  end
+  expect (length of sl.safe_text(exact) > 0) to be yes
+  let over = []
+  set i to 0
+  while i < 31
+    set over to push(over, unit)
+    set i to i + 1
+  end
+  set over to push(over, unit + "c")
+  expect sl.safe_text(over) to be ""
+  expect sl.text_width(over) to be 0
+  // Records remain explicitly quarantined until upstream exposes atomic bounds.
+  let a = "a"
+  set i to 0
+  while i < 254
+    set a to a + "a"
+    set i to i + 1
+  end
+  let c = a + "c"
+  expect (length of a) to be 255
+  expect (length of c) to be 256
+  let b = "b"
+  set i to 0
+  while i < 254
+    set b to b + "b"
+    set i to i + 1
+  end
+  let exact_rec = collections.namedtuple([a, b], [1, 2])
+  let over_rec = collections.namedtuple([c, b], [1, 2])
+  expect sl.safe_text(exact_rec) to be ""
+  expect sl.safe_text(over_rec) to be ""
+end
+
+test "capped frame excludes hidden overscan rows"
+  import gui_scroll_list as sl
+  let tall = sl.with_overscan(sl.with_row_height(sl.new_viewport(100, 10), 100000), 3)
+  let frame = sl.render_rbos_fb([], tall, {width: 320, y: 10})
+  expect frame.height to be 16384
+  expect frame.visible_count to be 10
+  let fills = 0
+  let texts = 0
+  let in_clip = no
+  let j = 0
+  while j < length of frame.commands
+    let cmd = frame.commands[j]
+    if cmd.op == "push_clip" then
+      set in_clip to yes
+    else
+      if cmd.op == "pop_clip" then
+        set in_clip to no
+      else
+        if in_clip then
+          if cmd.op == "fill_rect" then
+            set fills to fills + 1
+            expect (cmd.y >= 10) to be yes
+            expect (cmd.y + cmd.height <= 10 + frame.height) to be yes
+          end
+          if cmd.op == "draw_text" then
+            set texts to texts + 1
+            expect (cmd.y >= 10) to be yes
+            expect (cmd.y + cmd.height <= 10 + frame.height) to be yes
+          end
+        end
+      end
+    end
+    set j to j + 1
+  end
+  expect fills to be 10
+  expect texts to be 10
+  // Hidden overscan rows must not emit any row geometry at all.
+  let all_j = 0
+  while all_j < length of frame.commands
+    let acmd = frame.commands[all_j]
+    if acmd.op == "fill_rect" or acmd.op == "draw_text" then
+      if acmd.width < frame.width then
+        expect (acmd.y >= 10) to be yes
+        expect (acmd.y + acmd.height <= 10 + frame.height) to be yes
+      end
+    end
+    set all_j to all_j + 1
+  end
+  let scrolled = sl.scroll_to(tall, 5)
+  let sframe = sl.render_wasm([], scrolled, {width: 320, y: 10})
+  let sfills = 0
+  let sin_clip = no
+  let j2 = 0
+  while j2 < length of sframe.commands
+    let scmd = sframe.commands[j2]
+    if scmd.op == "push_clip" then
+      set sin_clip to yes
+    else
+      if scmd.op == "pop_clip" then
+        set sin_clip to no
+      else
+        if sin_clip then
+          if scmd.op == "fill_rect" then
+            if scmd.height < sframe.height then
+              expect (scmd.y + scmd.height <= 10 + sframe.height) to be yes
+              if scmd.y >= 10 then
+                set sfills to sfills + 1
+              end
+            end
+          end
+          if scmd.op == "draw_text" then
+            expect (scmd.y + scmd.height <= 10 + sframe.height) to be yes
+          end
+        end
+      end
+    end
+    set j2 to j2 + 1
+  end
+  expect sfills to be 10
+end
+
+test "layout-aware hit testing matches capped frame geometry"
+  import gui_scroll_list as sl
+  let tall = sl.with_overscan(sl.with_row_height(sl.new_viewport(100, 10), 100000), 3)
+  let geo = sl.frame_geometry(tall, {width: 320})
+  expect geo.width to be 320
+  expect geo.height to be 16384
+  expect geo.row_height to be 1638
+  expect sl.index_at_y(tall, 0) to be 0
+  expect sl.index_at_y(tall, 1637) to be 0
+  expect sl.index_at_y(tall, 1638) to be 1
+  expect sl.index_at_y(tall, 16383) to be 9
+  expect (sl.index_at_y(tall, 16384) is nothing) to be yes
+  expect sl.index_at_y_in_layout(tall, 1638, {width: 320}) to be 1
+  expect sl.y_for_index(tall, 9) to be 9 * 1638
+  expect (sl.y_for_index(tall, 10) is nothing) to be yes
+  expect (sl.y_for_index_in_layout(tall, 10, {width: 320}) is nothing) to be yes
+  let narrow = sl.with_row_height(sl.new_viewport(100000, 1000), 100000)
+  let g2 = sl.frame_geometry(narrow, {width: 4096})
+  expect g2.height to be 4096
+  expect g2.row_height to be 4
+  expect sl.y_for_index_in_layout(narrow, 999, {width: 4096}) to be 3996
+  expect sl.index_at_y_in_layout(narrow, 3996, {width: 4096}) to be 999
+  expect sl.index_at_y_in_layout(narrow, 4095, {width: 4096}) to be 999
+  expect (sl.index_at_y_in_layout(narrow, 4096, {width: 4096}) is nothing) to be yes
+  expect (sl.index_at_y_in_layout(narrow, 10, {width: 0}) is nothing) to be yes
+  let scrolled = sl.scroll_to(tall, 5)
+  expect sl.index_at_y(scrolled, 0) to be 5
+  expect sl.y_for_index(scrolled, 5) to be 0
+end
+
+test "sanitizer resets join state across whitespace and controls"
+  import gui_scroll_list as sl
+  let seps = ["\n", "\t", "\r", "\u0085", "\u2028", "\u2029"]
+  let i = 0
+  while i < length of seps
+    let raw = "😀" + seps[i] + "\u200d😀"
+    let clean = sl.sanitize_line(raw)
+    expect clean to be "😀 😀"
+    expect sl.sanitize_line(clean) to be clean
+    set i to i + 1
+  end
+  let ctrl = sl.sanitize_line("😀\u0000\u200d😀")
+  expect ctrl to be "😀😀"
+  expect sl.sanitize_line(ctrl) to be ctrl
+  expect sl.sanitize_line("😀\u200d😀") to be "😀\u200d😀"
+end
+
+test "invalid and non-finite selection inputs normalize to nothing"
+  import gui_scroll_list as sl
+  let base = sl.new_viewport(10, 3)
+  let nanish = sl.clamp_state({total: 10, height: 3, scroll_top: 0, selected: "NaN", overscan: 0, row_height: 1})
+  expect (nanish.selected is nothing) to be yes
+  let infinite = sl.clamp_state({total: 10, height: 3, scroll_top: 0, selected: "Infinity", overscan: 0, row_height: 1})
+  expect (infinite.selected is nothing) to be yes
+  let nonnum = sl.clamp_state({total: 10, height: 3, scroll_top: 0, selected: no, overscan: 0, row_height: 1})
+  expect (nonnum.selected is nothing) to be yes
+  expect (sl.select(base, "NaN").selected is nothing) to be yes
+  expect (sl.select_and_reveal(base, "NaN").selected is nothing) to be yes
+  expect sl.clamp_whole_checked(5, 0, 0, 9, yes) to be 0
+  expect sl.clamp_step_checked(5, -3, -10, 10, yes) to be -3
+  let valid = sl.clamp_state({total: 10, height: 3, scroll_top: 0, selected: 7, overscan: 0, row_height: 1})
+  expect valid.selected to be 7
+end
+
+test "control prefixes beyond the fixed scan window preserve visible text"
+  import gui_scroll_list as sl
+  let ctrl = "\u0000"
+  let i = 0
+  while i < 18
+    set ctrl to ctrl + ctrl
+    set i to i + 1
+  end
+  set ctrl to ctrl + "\u0000"
+  expect (length of ctrl) to be 262145
+  let raw = ctrl + "visible"
+  expect sl.sanitize_line(raw) to be "visible"
+  expect sl.safe_text(raw) to be "visible"
+  expect sl.truncate_text(raw, 7) to be "visible"
+  expect sl.fit_text(raw, 7) to be "visible"
+  expect sl.text_width(raw) to be 7
+  expect sl.tui_row(0, raw, nothing, 9, "> ") to be "  visible"
+end
+
+test "hidden overscan rows do not amplify frame text budget"
+  import gui_scroll_list as sl
+  let long = "x"
+  let i = 0
+  while i < 14
+    set long to long + long
+    set i to i + 1
+  end
+  let s = sl.with_overscan(sl.new_viewport(1000, 1), 100)
+  let frame = sl.render_wasm_virtual(s, {width: 4096, y: 5}, to(idx)
+    give long
+  end)
+  let draws = 0
+  let chars = 0
+  let outside = 0
+  let j = 0
+  while j < length of frame.commands
+    let cmd = frame.commands[j]
+    if cmd.op == "draw_text" then
+      set draws to draws + 1
+      set chars to chars + length of cmd.text
+      if cmd.y < 5 or cmd.y + cmd.height > 5 + frame.height then
+        set outside to outside + 1
+      end
+    end
+    if cmd.op == "fill_rect" then
+      if cmd.width < frame.width then
+        if cmd.y < 5 or cmd.y + cmd.height > 5 + frame.height then
+          set outside to outside + 1
+        end
+      end
+    end
+    set j to j + 1
+  end
+  expect draws to be 1
+  expect outside to be 0
+  expect (chars <= 262144) to be yes
+  expect (chars > 0) to be yes
+end
+
+test "streamed sanitizer keeps escape sequences intact across chunk boundaries"
+  import gui_scroll_list as sl
+  let a = "a"
+  let i = 0
+  while i < 14
+    set a to a + a
+    set i to i + 1
+  end
+  // 16382 ASCII chars then a CSI sequence crossing the 16384-char boundary.
+  let csi = text.slice(a, 0, 16382) + "\u001b[31mX"
+  let csi_out = sl.sanitize_line(csi)
+  expect (length of csi_out) to be 16383
+  expect (text.slice(csi_out, 16380, 3)) to be "aaX"
+  // OSC payload crossing the boundary must be dropped, not leaked.
+  let osc = text.slice(a, 0, 16370) + "\u001b]0;secretpayload\u0007tail"
+  let osc_out = sl.sanitize_line(osc)
+  expect (length of osc_out) to be 16374
+  expect (text.slice(osc_out, (length of osc_out) - 4, 4)) to be "tail"
+  // DCS control string crossing the boundary must be dropped, not leaked.
+  let dcs = text.slice(a, 0, 16370) + "\u001bP1;hidden\u001b\\end"
+  let dcs_out = sl.sanitize_line(dcs)
+  expect (length of dcs_out) to be 16373
+  expect (text.slice(dcs_out, (length of dcs_out) - 3, 3)) to be "end"
+  // Escape sequence starting exactly at chunk start still spans the boundary safely.
+  let ctrl = text.slice(a, 0, 16384)
+  let exact = "\u001b[31m" + ctrl + "tail"
+  let exact_out = sl.sanitize_line(exact)
+  expect (length of exact_out) to be 16384
+  expect (text.slice(exact_out, 0, 1)) to be "a"
+  expect (text.slice(exact_out, 16383, 1)) to be "a"
+end
+
+test "Unicode Cf deny table covers Arabic format controls"
+  import gui_scroll_list as sl
+  expect sl.sanitize_line("a\u0600b") to be "ab"
+  expect sl.sanitize_line("a\u0601b") to be "ab"
+  expect sl.sanitize_line("a\u0602b") to be "ab"
+  expect sl.sanitize_line("a\u0603b") to be "ab"
+  expect sl.sanitize_line("a\u0604b") to be "ab"
+  expect sl.sanitize_line("a\u0605b") to be "ab"
+  expect sl.sanitize_line("a\u06ddb") to be "ab"
+  expect sl.sanitize_line("a\u070fb") to be "ab"
+  expect sl.sanitize_line("a\u0890b") to be "ab"
+  expect sl.sanitize_line("a\u0891b") to be "ab"
+  expect sl.sanitize_line("a\u08e2b") to be "ab"
+end
+
+test "combining kana marks keep grapheme width invariants"
+  import gui_scroll_list as sl
+  let comb = sl.fit_text("a\u3099", 4)
+  expect comb to be "a\u3099   "
+  expect sl.text_width(comb) to be 4
+  let comb2 = sl.fit_text("a\u309a", 4)
+  expect comb2 to be "a\u309a   "
+  expect sl.text_width(comb2) to be 4
+  let tr = sl.truncate_text("a\u3099x", 1)
+  expect tr to be "a\u3099"
+  expect sl.text_width(tr) to be 1
+  let tr2 = sl.truncate_text("a\u309ax", 1)
+  expect tr2 to be "a\u309a"
+  expect sl.text_width(tr2) to be 1
+  expect sl.text_width("\u30a1") to be 2
+  expect sl.truncate_text("\u30a1", 2) to be "\u30a1"
+end
+
+test "layout-origin hit testing matches absolute frame coordinates"
+  import gui_scroll_list as sl
+  let s = sl.with_row_height(sl.scroll_to(sl.new_viewport(100, 5), 10), 20)
+  let layout = {x: 7, y: 20, width: 20}
+  expect sl.index_at_y_in_layout(s, 20, layout) to be 10
+  expect sl.index_at_y_in_layout(s, 39, layout) to be 10
+  expect sl.index_at_y_in_layout(s, 40, layout) to be 11
+  expect sl.index_at_y_in_layout(s, 119, layout) to be 14
+  expect (sl.index_at_y_in_layout(s, 19, layout) is nothing) to be yes
+  expect (sl.index_at_y_in_layout(s, 120, layout) is nothing) to be yes
+  expect sl.y_for_index_in_layout(s, 10, layout) to be 20
+  expect sl.y_for_index_in_layout(s, 11, layout) to be 40
+  expect sl.y_for_index_in_layout(s, 14, layout) to be 100
+  expect (sl.y_for_index_in_layout(s, 15, layout) is nothing) to be yes
+  let negative = {x: 0, y: -10, width: 20}
+  expect sl.index_at_y_in_layout(s, 0, negative) to be 10
+  expect (sl.index_at_y_in_layout(s, -11, negative) is nothing) to be yes
+  expect sl.y_for_index_in_layout(s, 10, negative) to be -10
+  // Default layout helpers remain screen-absolute at origin 0,0.
+  expect sl.index_at_y(s, 20) to be 11
+  expect sl.y_for_index(s, 11) to be 20
+end
+
+test "Cyrillic combining marks cannot bypass sanitizer fast paths"
+  import gui_scroll_list as sl
+  let marks = ["\u0483", "\u0489"]
+  let i = 0
+  while i < length of marks
+    let mark = marks[i]
+    let bomb = "a"
+    let j = 0
+    while j < 40
+      set bomb to bomb + mark
+      set j to j + 1
+    end
+    let clean = sl.sanitize_line(bomb)
+    expect (length of clean) to be 33
+    expect sl.text_width(clean) to be 1
+    expect (length of sl.safe_text(bomb)) to be 33
+    let cut = sl.truncate_text(bomb, 8)
+    expect (length of cut) to be 33
+    expect sl.text_width(cut) to be 1
+    let fitted = sl.fit_text(bomb, 8)
+    expect sl.text_width(fitted) to be 8
+    expect (length of fitted) to be 40
+    let row = sl.tui_row(0, bomb, nothing, 8, "> ")
+    expect sl.text_width(row) to be 8
+    set i to i + 1
+  end
+  // Neighbors outside the excluded combining range stay on the fast path.
+  let lower = "a"
+  let upper = "a"
+  let j = 0
+  while j < 40
+    set lower to lower + "\u0482"
+    set upper to upper + "\u048a"
+    set j to j + 1
+  end
+  expect sl.sanitize_line(lower) to be lower
+  expect sl.sanitize_line(upper) to be upper
+end
+
+test "over-budget ZWJ markers and streamed labels never end dangling"
+  import gui_scroll_list as sl
+  let chain = "👨\u200d👩\u200d👧\u200d👦\u200d👨"
+  expect (length of chain > 8) to be yes
+  let m = sl.marker_text(chain)
+  expect (length of m <= 8) to be yes
+  expect (text.slice(m, (length of m) - 1, 1) == "\u200d") to be no
+  expect (sl.text_width(m) <= 8) to be yes
+  expect sl.marker_blank(chain) to be sl.spaces(sl.text_width(m))
+  let family = "👨\u200d👩\u200d👧\u200d👦"
+  let repeated = family + family
+  let m2 = sl.marker_text(repeated)
+  expect m2 to be family
+  expect (text.slice(m2, (length of m2) - 1, 1) == "\u200d") to be no
+  let a = "a"
+  let i = 0
+  while i < 14
+    set a to a + a
+    set i to i + 1
+  end
+  let raw = text.slice(a, 0, 16382) + family + "tail"
+  let out = sl.sanitize_line(raw)
+  expect (length of out <= 16384) to be yes
+  expect (text.slice(out, (length of out) - 1, 1) == "\u200d") to be no
+  expect (sl.text_width(out) <= 16384) to be yes
+end
+
+test "streamed RI boundaries and overlong escapes are bounded and safe"
+  import gui_scroll_list as sl
+  let a = "a"
+  let i = 0
+  while i < 14
+    set a to a + a
+    set i to i + 1
+  end
+  let ri = "🇦"
+  let ris = ""
+  set i to 0
+  while i < 300
+    set ris to ris + ri
+    set i to i + 1
+  end
+  let out = sl.sanitize_line(text.slice(a, 0, 16381) + ris)
+  expect (length of out) to be 16383
+  expect (length of out) to be 16383
+  let payload = "x"
+  set i to 0
+  while i < 16
+    set payload to payload + payload
+    set i to i + 1
+  end
+  let osc = "\u001b]0;" + payload + "\u0007TAIL"
+  expect sl.sanitize_line(osc) to be ""
+  let dcs = "\u001bP" + payload + "\u001b\\TAIL"
+  expect sl.sanitize_line(dcs) to be ""
+end
+
+test "multi-megabyte forbidden and control inputs respect work budgets"
+  import gui_scroll_list as sl
+  let bidi = "\u202e"
+  let i = 0
+  while i < 21
+    set bidi to bidi + bidi
+    set i to i + 1
+  end
+  expect (length of bidi > 2000000) to be yes
+  expect sl.sanitize_line(bidi) to be ""
+  expect sl.truncate_text(bidi, 8) to be ""
+  expect sl.fit_text(bidi, 8) to be sl.spaces(8)
+  let nul = "\u0000"
+  set i to 0
+  while i < 21
+    set nul to nul + nul
+    set i to i + 1
+  end
+  expect sl.sanitize_line(nul) to be ""
+  expect sl.truncate_text(nul, 8) to be ""
 end
 

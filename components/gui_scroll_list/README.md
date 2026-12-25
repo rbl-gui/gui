@@ -68,15 +68,32 @@ producing invalid text. Labels are sanitized to a single line: CR/LF/TAB and
 Unicode line separators become spaces, while C0/C1 controls, ESC/CSI/OSC
 sequences, bidi overrides, and zero-width formatting characters are stripped.
 Text processing is bounded before grapheme segmentation, malformed UTF-8 is
-validated and stripped before sanitization, wide East Asian and emoji script
-blocks count as two cells, and valid emoji/script ZWJ sequences are preserved
-within bounded chains. Virtual label callbacks that are non-callable or throw
-degrade to blank labels.
+validated and stripped before sanitization, long inputs are sanitized in
+bounded streaming chunks so stripped-control prefixes cannot hide trailing
+visible text, wide East Asian and emoji
+script blocks count as two cells, and valid emoji/script ZWJ sequences are
+preserved within bounded chains. `clean_utf8_bytes` rejects non-numeric,
+fractional, or out-of-range elements, caps input length at `16384` bytes before
+scanning, and applies terminal/text sanitization to the repaired text.
+Virtual label callbacks that are non-callable or throw degrade to blank labels.
+
+List text coercion accepts at most `32` items and `512` characters of scalar
+values. Record coercion is quarantined until Redblue exposes an atomic field
+count/size bound: Redblue v0.49.1 has no raw record field-count primitive, and
+enumerating `keys(record)` would materialize every field before any cap could
+be enforced. See `docs/ledger/gui_scroll_list.md` (`[BLOCKED_BY_CORE]`).
 
 Framebuffer dimensions are capped (maximum height `16384`, maximum area
 `16777216` pixels); row heights are scaled to fit the capped frame so every
 reported visible row is painted inside the clip and the framebuffer scrollbar
-matches `scrollbar(state)` row geometry. Layout colors must be `#RGB`,
+matches `scrollbar(state)` row geometry. `frame_geometry(state, layout)` exposes
+the effective capped width, height, and row height, and
+`index_at_y_in_layout` / `y_for_index_in_layout` hit-test against that same
+capped geometry using screen-absolute `y` coordinates offset by `layout.y`
+(matching the emitted frame commands); `index_at_y` / `y_for_index` use the
+default layout. The aggregate frame text budget is distributed per visible row
+so every rendered row is padded/truncated to its row budget rather than later
+rows being silently blanked. Layout colors must be `#RGB`,
 `#RRGGBB`, or `#RRGGBBAA` hexadecimal values or they fall back to defaults.
 
 Framebuffer and WASM frames return:
