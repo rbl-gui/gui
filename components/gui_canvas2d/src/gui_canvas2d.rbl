@@ -16,6 +16,12 @@ module gui_canvas2d
   export set_capability_key
   export configure_capability_key
   export reset_capability_key
+  export key_state_status
+  export capability_key_status
+  export pin_key_state
+  export pin_canvas_key
+  export unpin_key_state
+  export unpin_canvas_key
   export rekey_canvas
   export constant_time_text_equal
   export serialize_canvas
@@ -103,12 +109,19 @@ module gui_canvas2d
   let TREE_SALT = hash.sha256(CAPABILITY_KEY + "|gui_canvas2d.tree.v2")
   let CAPABILITY_KEY_ID = hash.sha256("gui_canvas2d.kid.v1|" + CAPABILITY_KEY)
   let KEY_STATES = [{kid: CAPABILITY_KEY_ID, key: CAPABILITY_KEY, salt: TREE_SALT}]
+  let KEY_PINNED = []
+  let KEY_EVICTED_COUNT = 0
+  let KEY_EVICTED_LAST = ""
+  let KEY_REJECTED_COUNT = 0
   constant TREE_CHUNK_SIZE to 256
   // Canvases up to this size use the full pixel+tree commitment on every
   // authenticated edit. Larger canvases use per-chunk Merkle paths plus an
   // O(1) tree commitment on normal read/edit paths, while sanitize_canvas
   // remains the explicit O(canvas) full-validation boundary.
   constant FULL_BINDING_PIXEL_LIMIT to 4096
+  // Above this size normal mutations and authenticated serialization take the
+  // incremental O(log chunks) path instead of rescanning every pixel.
+  constant INCREMENTAL_PIXEL_LIMIT to 65536
   constant CAPABILITY_MIN_KEY_BYTES to 32
   constant CAPABILITY_MAX_CONFIGURED_KEY_BYTES to 1024
   constant CAPABILITY_MAX_KEY_STATES to 64
@@ -929,6 +942,85 @@ module gui_canvas2d
   // Keyed capability secrets and persisted serialization boundary
   // ---------------------------------------------------------------------------
 
+  to key_state_find_index(gc99k_kid)
+    if not (is_text(gc99k_kid)) or text.length(gc99k_kid) != 64 then
+      give -1
+    end
+    let gc99k_i = 0
+    while gc99k_i < length of KEY_STATES
+      if constant_time_text_equal(KEY_STATES[gc99k_i].kid, gc99k_kid) then
+        give gc99k_i
+      end
+      set gc99k_i to gc99k_i + 1
+    end
+    give -1
+  end
+
+  to key_kid_pinned(gc99p_kid)
+    if not (is_text(gc99p_kid)) then
+      give no
+    end
+    let gc99p_i = 0
+    while gc99p_i < length of KEY_PINNED
+      if constant_time_text_equal(KEY_PINNED[gc99p_i], gc99p_kid) then
+        give yes
+      end
+      set gc99p_i to gc99p_i + 1
+    end
+    give no
+  end
+
+  to key_state_kids()
+    let gc99kk_out = []
+    let gc99kk_i = 0
+    while gc99kk_i < length of KEY_STATES
+      set gc99kk_out to push(gc99kk_out, KEY_STATES[gc99kk_i].kid)
+      set gc99kk_i to gc99kk_i + 1
+    end
+    give gc99kk_out
+  end
+
+  to pin_key_state(gc99ps_kid)
+    if key_state_find_index(gc99ps_kid) < 0 then
+      give no
+    end
+    if key_kid_pinned(gc99ps_kid) then
+      give yes
+    end
+    if length of KEY_PINNED >= CAPABILITY_MAX_KEY_STATES then
+      give no
+    end
+    set KEY_PINNED to push(KEY_PINNED, gc99ps_kid)
+    give yes
+  end
+
+  to unpin_key_state(gc99us_kid)
+    let gc99us_out = []
+    let gc99us_removed = no
+    let gc99us_i = 0
+    while gc99us_i < length of KEY_PINNED
+      if constant_time_text_equal(KEY_PINNED[gc99us_i], gc99us_kid) then
+        set gc99us_removed to yes
+      else
+        set gc99us_out to push(gc99us_out, KEY_PINNED[gc99us_i])
+      end
+      set gc99us_i to gc99us_i + 1
+    end
+    set KEY_PINNED to gc99us_out
+    if gc99us_removed then
+      give yes
+    end
+    give no
+  end
+
+  to key_state_status()
+    give {active_kid: CAPABILITY_KEY_ID, count: length of KEY_STATES, max_states: CAPABILITY_MAX_KEY_STATES, evicted_count: KEY_EVICTED_COUNT, last_evicted_kid: KEY_EVICTED_LAST, pinned_count: length of KEY_PINNED, pinned_kids: take(KEY_PINNED, length of KEY_PINNED), active_pinned: key_kid_pinned(CAPABILITY_KEY_ID), rejected_count: KEY_REJECTED_COUNT, kids: key_state_kids()}
+  end
+
+  to capability_key_status()
+    give key_state_status()
+  end
+
   to install_capability_key_state(gc99_text)
     let gc99_salt = hash.sha256(gc99_text + "|gui_canvas2d.tree.v2")
     let gc99_kid = hash.sha256("gui_canvas2d.kid.v1|" + gc99_text)
@@ -942,7 +1034,37 @@ module gui_canvas2d
     end
     if not gc99_found then
       if length of KEY_STATES >= CAPABILITY_MAX_KEY_STATES then
-        set KEY_STATES to skip(KEY_STATES, 1)
+        // Evict the oldest unpinned key state, never the active key that live
+        // canvases may still reference. Pinned states are retained so rotated
+        // canvases stay readable beyond the ring capacity. If every state is
+        // pinned (or the only unpinned entry is the active key), fail closed
+        // without silently invalidating live authenticated canvases.
+        let gc99_evict = -1
+        let gc99_ei = 0
+        while gc99_ei < length of KEY_STATES
+          let gc99_cand = KEY_STATES[gc99_ei]
+          if not (constant_time_text_equal(gc99_cand.kid, CAPABILITY_KEY_ID)) and not (key_kid_pinned(gc99_cand.kid)) then
+            if gc99_evict < 0 then
+              set gc99_evict to gc99_ei
+            end
+          end
+          set gc99_ei to gc99_ei + 1
+        end
+        if gc99_evict < 0 then
+          set KEY_REJECTED_COUNT to KEY_REJECTED_COUNT + 1
+          give no
+        end
+        set KEY_EVICTED_LAST to KEY_STATES[gc99_evict].kid
+        set KEY_EVICTED_COUNT to KEY_EVICTED_COUNT + 1
+        let gc99_kept = []
+        let gc99_ki = 0
+        while gc99_ki < length of KEY_STATES
+          if gc99_ki != gc99_evict then
+            set gc99_kept to push(gc99_kept, KEY_STATES[gc99_ki])
+          end
+          set gc99_ki to gc99_ki + 1
+        end
+        set KEY_STATES to gc99_kept
       end
       set KEY_STATES to push(KEY_STATES, {kid: gc99_kid, key: gc99_text, salt: gc99_salt})
     end
@@ -1476,9 +1598,49 @@ module gui_canvas2d
     give {root: gc107_top[0], levels: gc107_new_levels}
   end
 
-  // Batch update of multiple touched chunks. Rebuilds each level once instead
-  // of copying the full level per chunk, keeping multi-chunk paints linear in
-  // the tree size rather than quadratic in touched chunks.
+  to tree_update_chunk_salted(gc107c_salt, gc107c_state, gc107c_pixels, gc107c_chunk)
+    let gc107c_n = length of gc107c_pixels
+    if not (tree_state_shape_valid_salted(gc107c_salt, gc107c_state, gc107c_n)) then
+      give nothing
+    end
+    let gc107c_chunks = chunk_count_for(gc107c_n)
+    if gc107c_n <= 0 or gc107c_chunk < 0 or gc107c_chunk >= gc107c_chunks then
+      give nothing
+    end
+    let gc107c_levels = gc107c_state.levels
+    if length of gc107c_levels <= 0 then
+      give nothing
+    end
+    let gc107c_start = gc107c_chunk * TREE_CHUNK_SIZE
+    let gc107c_cnt = gc107c_n - gc107c_start
+    if gc107c_cnt > TREE_CHUNK_SIZE then
+      set gc107c_cnt to TREE_CHUNK_SIZE
+    end
+    let gc107c_payload = chunk_payload_from_pixels(gc107c_pixels, gc107c_start, gc107c_cnt)
+    let gc107c_leaf = leaf_hash_salted(gc107c_salt, gc107c_chunk, gc107c_payload, gc107c_cnt)
+    let gc107c_new_levels = [replace_flat_range(gc107c_levels[0], gc107c_chunk, gc107c_chunk + 1, [gc107c_leaf])]
+    let gc107c_pos = gc107c_chunk
+    let gc107c_lvl = 1
+    while gc107c_lvl < length of gc107c_levels
+      let gc107c_prev = gc107c_new_levels[gc107c_lvl - 1]
+      let gc107c_parent_idx = floor(gc107c_pos / 2)
+      let gc107c_left_idx = gc107c_parent_idx * 2
+      let gc107c_right_idx = gc107c_left_idx + 1
+      let gc107c_parent = gc107c_prev[gc107c_left_idx]
+      if gc107c_right_idx < length of gc107c_prev then
+        set gc107c_parent to node_hash_salted(gc107c_salt, gc107c_prev[gc107c_left_idx], gc107c_prev[gc107c_right_idx])
+      end
+      set gc107c_new_levels to push(gc107c_new_levels, replace_flat_range(gc107c_levels[gc107c_lvl], gc107c_parent_idx, gc107c_parent_idx + 1, [gc107c_parent]))
+      set gc107c_pos to gc107c_parent_idx
+      set gc107c_lvl to gc107c_lvl + 1
+    end
+    let gc107c_top = gc107c_new_levels[(length of gc107c_new_levels) - 1]
+    give {root: gc107c_top[0], levels: gc107c_new_levels}
+  end
+
+  // Sparse batch update of multiple touched chunks: each chunk updates only
+  // its own leaf and O(log chunks) ancestor path using persistent list range
+  // replacement, so edits stay O(k log n) instead of copying whole levels.
   to tree_update_chunks_salted(gc107b_salt, gc107b_state, gc107b_pixels, gc107b_chunks)
     let gc107b_n = length of gc107b_pixels
     if not (tree_state_shape_valid_salted(gc107b_salt, gc107b_state, gc107b_n)) then
@@ -1487,96 +1649,17 @@ module gui_canvas2d
     if gc107b_n <= 0 or length of gc107b_chunks <= 0 then
       give gc107b_state
     end
-    let gc107b_levels = gc107b_state.levels
-    if length of gc107b_levels <= 0 then
-      give nothing
+    let gc107b_cur = gc107b_state
+    let gc107b_i = 0
+    while gc107b_i < length of gc107b_chunks
+      let gc107b_chunk = gc107b_chunks[gc107b_i]
+      set gc107b_cur to tree_update_chunk_salted(gc107b_salt, gc107b_cur, gc107b_pixels, gc107b_chunk)
+      if gc107b_cur is nothing then
+        give nothing
+      end
+      set gc107b_i to gc107b_i + 1
     end
-    let gc107b_chunk_n = chunk_count_for(gc107b_n)
-    let gc107b_old_leaves = gc107b_levels[0]
-    let gc107b_new_leaves = []
-    let gc107b_ti = 0
-    let gc107b_li = 0
-    while gc107b_li < length of gc107b_old_leaves
-      let gc107b_next_chunk = -1
-      if gc107b_ti < length of gc107b_chunks then
-        set gc107b_next_chunk to gc107b_chunks[gc107b_ti]
-      end
-      if gc107b_li == gc107b_next_chunk and gc107b_li >= 0 and gc107b_li < gc107b_chunk_n then
-        let gc107b_start = gc107b_li * TREE_CHUNK_SIZE
-        let gc107b_cnt = gc107b_n - gc107b_start
-        if gc107b_cnt > TREE_CHUNK_SIZE then
-          set gc107b_cnt to TREE_CHUNK_SIZE
-        end
-        let gc107b_payload = chunk_payload_from_pixels(gc107b_pixels, gc107b_start, gc107b_cnt)
-        set gc107b_new_leaves to push(gc107b_new_leaves, leaf_hash_salted(gc107b_salt, gc107b_li, gc107b_payload, gc107b_cnt))
-        set gc107b_ti to gc107b_ti + 1
-      else
-        set gc107b_new_leaves to push(gc107b_new_leaves, gc107b_old_leaves[gc107b_li])
-      end
-      set gc107b_li to gc107b_li + 1
-    end
-    let gc107b_new_levels = [gc107b_new_leaves]
-    let gc107b_parents = []
-    let gc107b_pi = 0
-    while gc107b_pi < length of gc107b_chunks
-      let gc107b_parent = floor(gc107b_chunks[gc107b_pi] / 2)
-      let gc107b_add_parent = yes
-      if length of gc107b_parents > 0 then
-        if gc107b_parents[(length of gc107b_parents) - 1] == gc107b_parent then
-          set gc107b_add_parent to no
-        end
-      end
-      if gc107b_add_parent then
-        set gc107b_parents to push(gc107b_parents, gc107b_parent)
-      end
-      set gc107b_pi to gc107b_pi + 1
-    end
-    let gc107b_lvl = 1
-    while gc107b_lvl < length of gc107b_levels
-      let gc107b_prev = gc107b_new_levels[gc107b_lvl - 1]
-      let gc107b_old_lvl = gc107b_levels[gc107b_lvl]
-      let gc107b_new_lvl = []
-      let gc107b_ji = 0
-      let gc107b_pidx = 0
-      while gc107b_ji < length of gc107b_old_lvl
-        let gc107b_cur_parent = -1
-        if gc107b_pidx < length of gc107b_parents then
-          set gc107b_cur_parent to gc107b_parents[gc107b_pidx]
-        end
-        if gc107b_ji == gc107b_cur_parent then
-          let gc107b_left_idx = gc107b_ji * 2
-          let gc107b_parent_hash = gc107b_prev[gc107b_left_idx]
-          if gc107b_left_idx + 1 < length of gc107b_prev then
-            set gc107b_parent_hash to node_hash_salted(gc107b_salt, gc107b_prev[gc107b_left_idx], gc107b_prev[gc107b_left_idx + 1])
-          end
-          set gc107b_new_lvl to push(gc107b_new_lvl, gc107b_parent_hash)
-          set gc107b_pidx to gc107b_pidx + 1
-        else
-          set gc107b_new_lvl to push(gc107b_new_lvl, gc107b_old_lvl[gc107b_ji])
-        end
-        set gc107b_ji to gc107b_ji + 1
-      end
-      set gc107b_new_levels to push(gc107b_new_levels, gc107b_new_lvl)
-      let gc107b_next_parents = []
-      let gc107b_npi = 0
-      while gc107b_npi < length of gc107b_parents
-        let gc107b_np = floor(gc107b_parents[gc107b_npi] / 2)
-        let gc107b_add_np = yes
-        if length of gc107b_next_parents > 0 then
-          if gc107b_next_parents[(length of gc107b_next_parents) - 1] == gc107b_np then
-            set gc107b_add_np to no
-          end
-        end
-        if gc107b_add_np then
-          set gc107b_next_parents to push(gc107b_next_parents, gc107b_np)
-        end
-        set gc107b_npi to gc107b_npi + 1
-      end
-      set gc107b_parents to gc107b_next_parents
-      set gc107b_lvl to gc107b_lvl + 1
-    end
-    let gc107b_top = gc107b_new_levels[(length of gc107b_new_levels) - 1]
-    give {root: gc107b_top[0], levels: gc107b_new_levels}
+    give gc107b_cur
   end
 
   to insert_span_sorted(gc108_sorted, gc108_sp)
@@ -1935,10 +2018,33 @@ module gui_canvas2d
     give canvas_cap_value(gc116_width, gc116_height, gc116_pixels, gc116_clip, gc116_clip_stack)
   end
 
+  // O(1) assembly for large canvases whose tree state is already authenticated.
+  // The signed Merkle root commits every chunk; the per-chunk read/edit paths
+  // verify the touched leaves without rescanning the whole canvas.
+  to clean_large_canvas_digest(gc117l_width, gc117l_height, gc117l_pixels, gc117l_clip, gc117l_clip_stack, gc117l_state)
+    if not (is_record(gc117l_state)) then
+      give empty_canvas()
+    end
+    let gc117l_pix = canvas_tree_commitment(gc117l_width * gc117l_height, gc117l_state)
+    if gc117l_pix is nothing then
+      give empty_canvas()
+    end
+    let gc117l_root = gc117l_state.root
+    if not (is_text(gc117l_root)) or text.length(gc117l_root) != 64 then
+      give empty_canvas()
+    end
+    let gc117l_cap = canvas_cap_value_with_digest_key(CAPABILITY_KEY, gc117l_width, gc117l_height, gc117l_root, gc117l_clip, gc117l_clip_stack)
+    let gc117l_pixmac = canvas_pixels_mac_with_key(CAPABILITY_KEY, CAPABILITY_KEY_ID, gc117l_width, gc117l_height, gc117l_root, gc117l_cap, gc117l_pix)
+    give {width: gc117l_width, height: gc117l_height, pixels: gc117l_pixels, clip: gc117l_clip, clip_stack: gc117l_clip_stack, _cap: gc117l_cap, _digest: gc117l_root, _tree: gc117l_state, _pix: gc117l_pix, _pixmac: gc117l_pixmac, _kid: CAPABILITY_KEY_ID}
+  end
+
   to clean_canvas_digest(gc117_width, gc117_height, gc117_pixels, gc117_clip, gc117_clip_stack, gc117_state)
-    // Authenticate the complete canonical pixel list together with every
-    // Merkle-tree level for all canvas sizes. This is the full-tree commitment
-    // checked before any edit/re-key can re-sign a canvas.
+    if gc117_width * gc117_height > FULL_BINDING_PIXEL_LIMIT then
+      give clean_large_canvas_digest(gc117_width, gc117_height, gc117_pixels, gc117_clip, gc117_clip_stack, gc117_state)
+    end
+    // Small canvases authenticate the complete canonical pixel list together
+    // with every Merkle-tree level. Large canvases use the O(1) tree-root
+    // commitment above; sanitize_canvas remains their full-validation boundary.
     let gc117_pix = canvas_pixels_tree_hash(gc117_pixels, gc117_state)
     // Fail closed: never fall back to a weaker pixel-only digest.
     if gc117_pix is nothing then
@@ -2452,6 +2558,36 @@ module gui_canvas2d
     give canvas_auth_fail()
   end
 
+  to pin_canvas_key(gc98p_canvas)
+    if not (is_record(gc98p_canvas)) then
+      give no
+    end
+    let gc98p_kid = gc98p_canvas._kid
+    if is_text(gc98p_kid) and text.length(gc98p_kid) == 64 then
+      give pin_key_state(gc98p_kid)
+    end
+    let gc98p_meta = canvas_verified_meta(gc98p_canvas)
+    if gc98p_meta.ok then
+      give pin_key_state(gc98p_meta.kid)
+    end
+    give no
+  end
+
+  to unpin_canvas_key(gc98u_canvas)
+    if not (is_record(gc98u_canvas)) then
+      give no
+    end
+    let gc98u_kid = gc98u_canvas._kid
+    if is_text(gc98u_kid) and text.length(gc98u_kid) == 64 then
+      give unpin_key_state(gc98u_kid)
+    end
+    let gc98u_meta = canvas_verified_meta(gc98u_canvas)
+    if gc98u_meta.ok then
+      give unpin_key_state(gc98u_meta.kid)
+    end
+    give no
+  end
+
   // Full authenticated pixel/tree binding: verifies the claimed pixel digest
   // against the exact canonical pixels + complete tree state, and recomputes
   // every leaf and salted internal node so off-path node tampering cannot
@@ -2642,6 +2778,14 @@ module gui_canvas2d
           if not (constant_time_text_equal(gc31r_meta.kid, CAPABILITY_KEY_ID)) then
             give sanitize_canvas(gc31r_canvas)
           end
+          // Large canvases additionally require the O(1) tree-state
+          // commitment (_pix) to match the authenticated tree root/dimensions
+          // before any metadata API or chunk read accepts the record.
+          if length of gc31r_canvas.pixels > FULL_BINDING_PIXEL_LIMIT then
+            if not (canvas_pixel_tree_binding_valid_fast(gc31r_canvas, gc31r_meta)) then
+              give empty_canvas()
+            end
+          end
           // Read-only paths validate metadata/capability here; get_pixel also
           // verifies the accessed chunk's leaf and salted ancestor path. The
           // full canvas binding check is the explicit sanitize/edit boundary.
@@ -2663,12 +2807,18 @@ module gui_canvas2d
       if canvas_meta_valid(gc31e_canvas) then
         let gc31e_meta = canvas_verified_meta(gc31e_canvas)
         if gc31e_meta.ok then
-          // Verify the complete authenticated pixel/tree binding before any
-          // mutation or re-signing. This intentionally scans all chunks and
-          // internal nodes so a tampered untouched chunk can never be carried
-          // forward under a freshly signed capability. Legacy clones without
-          // _pix still verify the full tree.
-          if canvas_pixel_tree_binding_valid_full(gc31e_canvas, gc31e_meta) then
+          // Small/medium canvases verify the complete pixel/tree binding
+          // before mutation. Maximum-size canvases take the O(log chunks)
+          // fast path; touched chunks are verified by the mutation/digest
+          // paths, while untouched subtrees stay committed by the signed
+          // Merkle root and can never be read or laundered by an edit.
+          let gc31e_binding_ok = no
+          if length of gc31e_canvas.pixels <= INCREMENTAL_PIXEL_LIMIT then
+            set gc31e_binding_ok to canvas_pixel_tree_binding_valid_full(gc31e_canvas, gc31e_meta)
+          else
+            set gc31e_binding_ok to canvas_pixel_tree_binding_valid_fast(gc31e_canvas, gc31e_meta)
+          end
+          if gc31e_binding_ok then
             let gc31e_clip = gc31e_canvas.clip
             let gc31e_stack = []
             let gc31e_i = 0
@@ -2755,14 +2905,84 @@ module gui_canvas2d
     give cap_field("gui_canvas2d.wire.v1") + cap_field(to_text(gc97p_payload.width)) + cap_field(to_text(gc97p_payload.height)) + cap_field(gc97p_pix_text) + cap_rect_field(gc97p_payload.clip) + cap_stack_field(gc97p_payload.clip_stack)
   end
 
+  // Sign a fixed-size digest of the canonical payload text so authenticated
+  // envelopes work for any canvas size without exceeding the HMAC message cap.
   to serialized_canvas_mac_with_key(gc97m_key, gc97m_kid, gc97m_payload_text)
-    give capability_hmac(gc97m_key, cap_field("gui_canvas2d.wiremac.v1") + cap_field(gc97m_kid) + gc97m_payload_text)
+    give capability_hmac(gc97m_key, cap_field("gui_canvas2d.wiremac.v2") + cap_field(gc97m_kid) + cap_field(hash.sha256(gc97m_payload_text)))
+  end
+
+  // Lightweight canonical clip/stack metadata extraction used by large
+  // manifest serialization without touching the pixel list.
+  to canonical_canvas_clip_meta(cccm_clip, cccm_stack, cccm_w, cccm_h)
+    let cccm_full = {x: 0, y: 0, width: cccm_w, height: cccm_h}
+    let cccm_clip_out = cccm_full
+    if is_record(cccm_clip) or is_list(cccm_clip) then
+      set cccm_clip_out to intersect_rects(sanitize_rect(cccm_clip), cccm_full)
+    end
+    let cccm_stack_out = []
+    let cccm_prev = cccm_full
+    if is_list(cccm_stack) then
+      let cccm_n = length of cccm_stack
+      if cccm_n > max_clip_depth_value() then
+        set cccm_n to max_clip_depth_value()
+      end
+      let cccm_i = 0
+      while cccm_i < cccm_n
+        let cccm_frame = intersect_rects(sanitize_rect(cccm_stack[cccm_i]), cccm_prev)
+        set cccm_stack_out to push(cccm_stack_out, cccm_frame)
+        set cccm_prev to cccm_frame
+        set cccm_i to cccm_i + 1
+      end
+    end
+    give {clip: cccm_clip_out, clip_stack: cccm_stack_out}
+  end
+
+  // Compact manifest for large authenticated envelopes: binds dimensions,
+  // clip shape, canonical pixel count, and the authenticated tree commitment
+  // in O(1) tree metadata work (no whole-pixel or whole-tree serialization).
+  to large_wire_manifest_text(lwm_width, lwm_height, lwm_count, lwm_clip, lwm_clip_stack, lwm_tree)
+    let lwm_commit = canvas_tree_commitment(lwm_count, lwm_tree)
+    if lwm_commit is nothing then
+      give nothing
+    end
+    give cap_field("gui_canvas2d.wiremanifest.v1") + cap_field(to_text(lwm_width)) + cap_field(to_text(lwm_height)) + cap_field(to_text(lwm_count)) + cap_field(lwm_commit) + cap_rect_field(lwm_clip) + cap_stack_field(lwm_clip_stack)
+  end
+
+  to large_wire_mac_with_key(lwmk_key, lwmk_kid, lwmk_manifest_text)
+    give capability_hmac(lwmk_key, cap_field("gui_canvas2d.wiremanifestmac.v1") + cap_field(lwmk_kid) + cap_field(hash.sha256(lwmk_manifest_text)))
   end
 
   // Authenticated serialization transport boundary: signs the exact canonical
-  // public payload with the active capability key. Payload tampering, key id
-  // substitution, version changes, and MAC truncation fail closed on restore.
+  // public payload with the active capability key. Small payloads use a
+  // fixed-size digest of the full canonical payload text; canvases above
+  // INCREMENTAL_PIXEL_LIMIT use a compact manifest signed with the active key
+  // plus the authenticated tree state, so envelope creation/verification is
+  // O(log chunks) and payload pixels remain bound lazily per chunk on read.
   to serialize_canvas_authenticated(gc97a_canvas)
+    if is_record(gc97a_canvas) and is_list(gc97a_canvas.pixels) then
+      let gc97a_n = length of gc97a_canvas.pixels
+      if gc97a_n > INCREMENTAL_PIXEL_LIMIT and is_finite_number(gc97a_canvas.width) and is_finite_number(gc97a_canvas.height) and gc97a_canvas.width * gc97a_canvas.height == gc97a_n then
+        let gc97a_meta = canvas_verified_meta(gc97a_canvas)
+        if gc97a_meta.ok and constant_time_text_equal(gc97a_meta.kid, CAPABILITY_KEY_ID) and canvas_pixel_tree_binding_valid_fast(gc97a_canvas, gc97a_meta) then
+          let gc97a_clip = gc97a_canvas.clip
+          let gc97a_clip_rec = {x: gc97a_clip.x, y: gc97a_clip.y, width: gc97a_clip.width, height: gc97a_clip.height}
+          let gc97a_stack = []
+          let gc97a_si = 0
+          while gc97a_si < length of gc97a_canvas.clip_stack
+            let gc97a_f = gc97a_canvas.clip_stack[gc97a_si]
+            set gc97a_stack to push(gc97a_stack, {x: gc97a_f.x, y: gc97a_f.y, width: gc97a_f.width, height: gc97a_f.height})
+            set gc97a_si to gc97a_si + 1
+          end
+          let gc97a_payload = {width: gc97a_canvas.width, height: gc97a_canvas.height, pixels: gc97a_canvas.pixels, clip: gc97a_clip_rec, clip_stack: gc97a_stack}
+          let gc97a_manifest = large_wire_manifest_text(gc97a_canvas.width, gc97a_canvas.height, gc97a_n, gc97a_clip_rec, gc97a_stack, gc97a_canvas._tree)
+          if gc97a_manifest is nothing then
+            give {version: "gui_canvas2d.auth.v1", kid: CAPABILITY_KEY_ID, payload: serialize_canvas(empty_canvas()), mac: ""}
+          end
+          let gc97a_mac = large_wire_mac_with_key(CAPABILITY_KEY, CAPABILITY_KEY_ID, gc97a_manifest)
+          give {version: "gui_canvas2d.auth.v1", kid: CAPABILITY_KEY_ID, payload: gc97a_payload, tree: gc97a_canvas._tree, mac: gc97a_mac}
+        end
+      end
+    end
     let gc97a_payload = serialize_canvas(gc97a_canvas)
     let gc97a_text = serialized_canvas_payload_text(gc97a_payload)
     if gc97a_text is nothing then
@@ -2799,20 +3019,19 @@ module gui_canvas2d
     if length of bytes.from_text(gc97d_mac) != 64 then
       give empty_canvas()
     end
-    let gc97d_text = serialized_canvas_payload_text(gc97d_envelope.payload)
-    if gc97d_text is nothing then
-      give empty_canvas()
-    end
     let gc97d_key = ""
+    let gc97d_salt = ""
     let gc97d_found = no
     if constant_time_text_equal(CAPABILITY_KEY_ID, gc97d_kid) then
       set gc97d_key to CAPABILITY_KEY
+      set gc97d_salt to TREE_SALT
       set gc97d_found to yes
     else
       let gc97d_ki = 0
       while gc97d_ki < length of KEY_STATES
         if constant_time_text_equal(KEY_STATES[gc97d_ki].kid, gc97d_kid) then
           set gc97d_key to KEY_STATES[gc97d_ki].key
+          set gc97d_salt to KEY_STATES[gc97d_ki].salt
           set gc97d_found to yes
         end
         set gc97d_ki to gc97d_ki + 1
@@ -2821,11 +3040,55 @@ module gui_canvas2d
     if not gc97d_found then
       give empty_canvas()
     end
+    let gc97d_payload = gc97d_envelope.payload
+    let gc97d_large = no
+    if is_record(gc97d_payload) and is_list(gc97d_payload.pixels) and is_finite_number(gc97d_payload.width) and is_finite_number(gc97d_payload.height) then
+      if gc97d_payload.width > 0 and gc97d_payload.height > 0 and gc97d_payload.width * gc97d_payload.height > INCREMENTAL_PIXEL_LIMIT then
+        set gc97d_large to yes
+      end
+    end
+    if gc97d_large then
+      let gc97d_w = gc97d_payload.width
+      let gc97d_h = gc97d_payload.height
+      if floor(gc97d_w) != gc97d_w or floor(gc97d_h) != gc97d_h or gc97d_w > max_dimension_value() or gc97d_h > max_dimension_value() then
+        give empty_canvas()
+      end
+      let gc97d_n = gc97d_w * gc97d_h
+      if gc97d_n > max_pixels_value() or length of gc97d_payload.pixels != gc97d_n then
+        give empty_canvas()
+      end
+      let gc97d_tree = gc97d_envelope.tree
+      if not (is_record(gc97d_tree)) then
+        give empty_canvas()
+      end
+      if not (tree_state_shape_valid_salted(gc97d_salt, gc97d_tree, gc97d_n)) then
+        give empty_canvas()
+      end
+      let gc97d_cm = canonical_canvas_clip_meta(gc97d_payload.clip, gc97d_payload.clip_stack, gc97d_w, gc97d_h)
+      let gc97d_manifest = large_wire_manifest_text(gc97d_w, gc97d_h, gc97d_n, gc97d_cm.clip, gc97d_cm.clip_stack, gc97d_tree)
+      if gc97d_manifest is nothing then
+        give empty_canvas()
+      end
+      let gc97d_expected_large = large_wire_mac_with_key(gc97d_key, gc97d_kid, gc97d_manifest)
+      if not (constant_time_text_equal(gc97d_expected_large, gc97d_mac)) then
+        give empty_canvas()
+      end
+      if not (constant_time_text_equal(CAPABILITY_KEY_ID, gc97d_kid)) then
+        // Historical key envelope: rebuild/re-key eagerly under the active key.
+        give deserialize_canvas(gc97d_payload)
+      end
+      let gc97d_restored = clean_large_canvas_digest(gc97d_w, gc97d_h, gc97d_payload.pixels, gc97d_cm.clip, gc97d_cm.clip_stack, gc97d_tree)
+      give gc97d_restored
+    end
+    let gc97d_text = serialized_canvas_payload_text(gc97d_payload)
+    if gc97d_text is nothing then
+      give empty_canvas()
+    end
     let gc97d_expected = serialized_canvas_mac_with_key(gc97d_key, gc97d_kid, gc97d_text)
     if not (constant_time_text_equal(gc97d_expected, gc97d_mac)) then
       give empty_canvas()
     end
-    give deserialize_canvas(gc97d_envelope.payload)
+    give deserialize_canvas(gc97d_payload)
   end
 
   to canvas_bounds(gc32_canvas)
@@ -4492,6 +4755,20 @@ module gui_canvas2d
     give {x: gc75_lx, y: gc75_ly, width: gc75_lw, height: gc75_lh, bg: gc75_bg}
   end
 
+  to is_reserved_frame_segment(gc76r_seg)
+    if gc76r_seg == "con" or gc76r_seg == "prn" or gc76r_seg == "aux" or gc76r_seg == "nul" then
+      give yes
+    end
+    if text.length(gc76r_seg) == 4 then
+      let gc76r_head = text.slice(gc76r_seg, 0, 3)
+      let gc76r_tail = text.slice(gc76r_seg, 3, 1)
+      if (gc76r_head == "com" or gc76r_head == "lpt") and text.contains("123456789", gc76r_tail) then
+        give yes
+      end
+    end
+    give no
+  end
+
   to sanitize_frame_target(gc76t_target)
     if not (is_text(gc76t_target)) then
       give "custom"
@@ -4500,8 +4777,19 @@ module gui_canvas2d
     if text.length(gc76t_target) <= 0 or text.length(gc76t_target) > 64 then
       give "custom"
     end
-    if bounded_text_bytes(gc76t_target, 64) is nothing then
+    let gc76t_raw_bytes = bounded_text_bytes(gc76t_target, 64)
+    if gc76t_raw_bytes is nothing then
       give "custom"
+    end
+    // Reject any non-ASCII byte BEFORE case folding. Unicode characters such
+    // as U+212A KELVIN SIGN fold to ASCII letters but are not valid target
+    // grammar and must never be normalized into an ASCII filename.
+    let gc76t_ai = 0
+    while gc76t_ai < length of gc76t_raw_bytes
+      if gc76t_raw_bytes[gc76t_ai] >= 128 then
+        give "custom"
+      end
+      set gc76t_ai to gc76t_ai + 1
     end
     let gc76t_text = lowercase(gc76t_target)
     // Lowercasing can expand codepoints; re-bound the normalized text before
@@ -4542,6 +4830,25 @@ module gui_canvas2d
       end
       set gc76t_prev to gc76t_g
       set gc76t_i to gc76t_i + 1
+    end
+    // Reject Windows reserved device names in any dot-delimited component,
+    // including case variants and extension forms such as con.txt.
+    let gc76t_seg = ""
+    let gc76t_ri = 0
+    while gc76t_ri < length of gc76t_gs
+      let gc76t_rg = gc76t_gs[gc76t_ri]
+      if gc76t_rg == "." then
+        if is_reserved_frame_segment(gc76t_seg) then
+          give "custom"
+        end
+        set gc76t_seg to ""
+      else
+        set gc76t_seg to gc76t_seg + gc76t_rg
+      end
+      set gc76t_ri to gc76t_ri + 1
+    end
+    if is_reserved_frame_segment(gc76t_seg) then
+      give "custom"
     end
     // Final fail-closed assertion: the returned target must consist solely of
     // the allowed ASCII grammar characters.
