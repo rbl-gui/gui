@@ -41,31 +41,41 @@ A canvas is a plain record:
   update only affected leaf chunks and ancestor hashes instead of re-hashing
   every chunk, so repeated edits on a maximum-size canvas are not quadratic.
   Canvases also carry a full pixel-and-tree commitment (`_pix`) guarded by
-  `_pixmac`. `_pix` hashes the complete pixel list together with the canonical
-  serialization of every Merkle-tree level, and `_pixmac` binds that digest to
-  the canvas width, height, tree root/digest, full capability, key id, and a
-  domain-separated version tag (`gui_canvas2d.pixmac.v2`). Splicing `_pix`,
-  `_pixmac`, or pixels from another canvas therefore fails even when the
-  dimensions, pixels, or clip match; legacy clones without those fields fall
-  back to a full leaf-by-leaf verification. Overlapping row spans are clipped,
+  `_pixmac`. Canonical pixel data and Merkle-tree levels are joined with
+  unambiguous delimiters so delimiter- or newline-containing legacy inputs
+  cannot collide. `_pix` hashes the complete canonical pixel list together
+  with every Merkle-tree level for all canvas sizes. `_pixmac` binds that
+  digest to the canvas width, height, tree root/digest, full capability, key
+  id, and a domain-separated version tag (`gui_canvas2d.pixmac.v2`). Splicing
+  `_pix`, `_pixmac`, or pixels from another canvas therefore fails even when
+  the dimensions, pixels, or clip match; legacy clones without those fields
+  fall back to leaf-by-leaf verification. Overlapping row spans are clipped,
   sorted, and merged into disjoint intervals before painting and before digest
-  updates, so every painted pixel contributes exactly once.
+  updates, so every painted pixel contributes exactly once. Normal read/edit
+  paths are stateless and do not retain global pixel/tree caches; reads verify
+  the accessed chunk's Merkle path, while every edit/re-key validates the full
+  pixel-and-tree commitment before re-signing so touched or untouched chunk
+  tampering fails closed.
 
-  `sanitize_canvas` revalidates dimensions, pixel-list length, clip bounds,
-  stack depth, the capability, the `_pix`/`_pixmac` identity binding, the exact
-  tree depth, every leaf, and every internal node hash against the
-  authenticated tree before accepting a canvas. Cached-digest pixel
-  substitution, forged public markers, altered clips, spliced/replayed
-  capabilities, and cross-canvas pixel/MAC splice attempts are rejected and
-  repaired by a full sanitization pass. Read-only metadata queries verify
-  dimensions/clip/capability; `get_pixel` additionally verifies the accessed
-  chunk's leaf and ancestor path before returning canonicalized data, so an
-  altered chunk cannot be read through a stale capability while an untouched
-  sibling chunk remains independently verifiable. Mutating operations verify
-  the authenticated pixel-and-tree binding before re-signing (including every
-  node in the tree commitment, or a full leaf check for legacy clones),
-  preventing cross-chunk substitution or tampered internal nodes from being
-  laundered into a freshly authenticated canvas.
+  `sanitize_canvas` is the explicit full-validation boundary: it revalidates
+  dimensions, pixel-list length, clip bounds, stack depth, the capability, the
+  `_pix`/`_pixmac` identity binding, the exact tree depth, every leaf, and
+  every internal node hash against the authenticated tree before accepting a
+  canvas. Cached-digest pixel substitution, forged public markers, altered
+  clips, spliced/replayed capabilities, and cross-canvas pixel/MAC splice
+  attempts are rejected and repaired by a full sanitization pass. Read-only
+  metadata queries verify dimensions/clip/capability; `get_pixel` additionally
+  verifies the accessed chunk's leaf and salted ancestor path (including
+  constant-time stored-node comparisons) before returning canonicalized data,
+  so an altered chunk cannot be read through a stale capability while an
+  untouched sibling chunk remains independently verifiable. Mutating
+  operations verify the touched chunks and their paths before re-signing.
+  Every edit and re-key path validates the complete pixel-and-tree commitment
+  (including legacy clones recomputing every salted internal node) before any
+  fresh capability is issued, so tampering in a touched chunk, an untouched
+  chunk, or an off-path node fails closed and is never re-signed. `sanitize_canvas`
+  remains the explicit full-repair boundary and rejects/repairs inconsistent
+  records rather than returning them as authenticated.
 
 ### Capability keys and persistence boundary
 
@@ -97,22 +107,28 @@ A canvas is a plain record:
   `_digest`, `_pix`, `_pixmac`, `_tree`, or `_kid`. `deserialize_canvas(record)`
   is the untrusted trust boundary: it discards any supplied authentication
   fields, canonicalizes dimensions/pixels/clips, and re-keys the canvas under
-  the current capability key. The serialized payload itself is unauthenticated
-  data; callers that require transport integrity must protect or authenticate
-  it separately. For cross-process transfer without transport auth, configure
-  the same shared key on both sides and deserialize there to reproduce the
-  original capability; alternatively accept re-keying under the receiver's key.
+  the current capability key. That bare payload is unauthenticated data;
+  callers that require transport integrity use the authenticated envelope
+  boundary `serialize_canvas_authenticated(canvas)` /
+  `deserialize_canvas_authenticated(envelope)`, which signs the exact canonical
+  payload with the capability key (`version: "gui_canvas2d.auth.v1"`, key id,
+  and HMAC-SHA256 MAC) and fails closed to an empty canvas on payload, clip,
+  version, key-id, or MAC tampering. For cross-process transfer, configure the
+  same shared key on both sides so authenticated envelopes verify and reproduce
+  the original capability; alternatively accept re-keying under the receiver's
+  key via bare deserialization.
   `capability_hmac(key, message)` normalizes both text and raw byte-list inputs
   to one canonical byte-list representation, including keys longer than the
-  64-byte SHA-256 HMAC block size, and compares secrets in constant time.
+  64-byte SHA-256 HMAC block size, rejects empty keys with `""` (fail closed),
+  and compares secrets in constant time.
 - `#rgb` shorthand is expanded and uppercase hex is normalized to lowercase.
 - The actual `nothing` value, `""`, `"transparent"`, `"none"`, and `"nothing"`
   (matched case-insensitively after trimming) are transparent/erasing colors.
 - Invalid colors are ignored for draw calls (no-op), while transparent colors
   erase pixels when painted.
-- Color-string preprocessing is capped at `64` graphemes; longer strings are
-  rejected by an O(1) text-length check before any byte conversion or
-  normalization work.
+- Color-string preprocessing is capped at `64` bytes; a pre-conversion
+  codepoint-length guard keeps `bytes.from_text` allocations bounded even for
+  a single adversarial combining/ZWJ grapheme containing multi-megabyte text.
 - Coordinates are sanitized and floored. `clamp_whole` validates finite,
   ordered bounds and clamps only after flooring; invalid fallback arguments
   are normalized and bounded so they cannot escape the sanitizer contract.
@@ -144,6 +160,8 @@ A canvas is a plain record:
 - `set_capability_key(key)` / `configure_capability_key(key)`,
   `reset_capability_key()`, `rekey_canvas(canvas)`,
   `serialize_canvas(canvas)`, `deserialize_canvas(record)`,
+  `serialize_canvas_authenticated(canvas)`,
+  `deserialize_canvas_authenticated(envelope)`,
   `capability_hmac(key, message)` (malformed or oversized keys/messages return
   `""`), `constant_time_text_equal(left, right)`
 - `is_finite_number(value)`, `clamp_whole(value, fallback, least, most)`,

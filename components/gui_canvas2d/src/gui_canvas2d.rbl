@@ -19,6 +19,8 @@ module gui_canvas2d
   export rekey_canvas
   export constant_time_text_equal
   export serialize_canvas
+  export serialize_canvas_authenticated
+  export deserialize_canvas_authenticated
   export deserialize_canvas
   export is_finite_number
   export clamp_whole
@@ -102,6 +104,11 @@ module gui_canvas2d
   let CAPABILITY_KEY_ID = hash.sha256("gui_canvas2d.kid.v1|" + CAPABILITY_KEY)
   let KEY_STATES = [{kid: CAPABILITY_KEY_ID, key: CAPABILITY_KEY, salt: TREE_SALT}]
   constant TREE_CHUNK_SIZE to 256
+  // Canvases up to this size use the full pixel+tree commitment on every
+  // authenticated edit. Larger canvases use per-chunk Merkle paths plus an
+  // O(1) tree commitment on normal read/edit paths, while sanitize_canvas
+  // remains the explicit O(canvas) full-validation boundary.
+  constant FULL_BINDING_PIXEL_LIMIT to 4096
   constant CAPABILITY_MIN_KEY_BYTES to 32
   constant CAPABILITY_MAX_CONFIGURED_KEY_BYTES to 1024
   constant CAPABILITY_MAX_KEY_STATES to 64
@@ -297,6 +304,24 @@ module gui_canvas2d
     give text.grapheme_count(gc13_rest) == 0
   end
 
+  // Convert text only after a bounded pre-conversion guard. Checking
+  // text.length first caps the number of codepoints (and therefore UTF-8
+  // bytes at <= 4x the cap), so a single adversarial combining/ZWJ grapheme
+  // with multi-megabyte content is rejected before bytes.from_text allocates.
+  to bounded_text_bytes(gc13b_text, gc13b_max_bytes)
+    if not (is_text(gc13b_text)) then
+      give nothing
+    end
+    if text.length(gc13b_text) > gc13b_max_bytes then
+      give nothing
+    end
+    let gc13b_raw = bytes.from_text(gc13b_text)
+    if length of gc13b_raw > gc13b_max_bytes then
+      give nothing
+    end
+    give gc13b_raw
+  end
+
   to is_transparent(gc14_value)
     if gc14_value is nothing then
       give yes
@@ -304,10 +329,7 @@ module gui_canvas2d
     if not (is_text(gc14_value)) then
       give no
     end
-    if text.length(gc14_value) > max_color_length_value() then
-      give no
-    end
-    if length of bytes.from_text(gc14_value) > max_color_length_value() then
+    if bounded_text_bytes(gc14_value, max_color_length_value()) is nothing then
       give no
     end
     let gc14_low = lowercase(text.trim(gc14_value))
@@ -324,10 +346,7 @@ module gui_canvas2d
     if not (is_text(gc15_value)) then
       give ""
     end
-    if text.length(gc15_value) > max_color_length_value() then
-      give ""
-    end
-    if length of bytes.from_text(gc15_value) > max_color_length_value() then
+    if bounded_text_bytes(gc15_value, max_color_length_value()) is nothing then
       give ""
     end
     let gc15_low = lowercase(text.trim(gc15_value))
@@ -488,6 +507,215 @@ module gui_canvas2d
     give no
   end
 
+  // Clip-equivalent half-open rectangle intersection for raw finite shape
+  // geometry. Unlike sanitize_rect, huge negative origins and huge extents are
+  // intersected against the clip before any bound clamping, so a shape that
+  // spans the whole clip is never lost to an arbitrary coordinate cap.
+  to clipped_rect_intersection(cri_x, cri_y, cri_w, cri_h, cri_clip)
+    let cri_empty = {x: 0, y: 0, width: 0, height: 0}
+    if not (is_finite_number(cri_x)) or not (is_finite_number(cri_y)) then
+      give cri_empty
+    end
+    if not (is_finite_number(cri_w)) or not (is_finite_number(cri_h)) then
+      give cri_empty
+    end
+    if not (is_record(cri_clip)) then
+      give cri_empty
+    end
+    if not (is_finite_number(cri_clip.x)) or not (is_finite_number(cri_clip.y)) or not (is_finite_number(cri_clip.width)) or not (is_finite_number(cri_clip.height)) then
+      give cri_empty
+    end
+    if cri_clip.width <= 0 or cri_clip.height <= 0 then
+      give cri_empty
+    end
+    let cri_rw = floor(cri_w)
+    let cri_rh = floor(cri_h)
+    if cri_rw <= 0 or cri_rh <= 0 then
+      give cri_empty
+    end
+    let cri_x0 = floor(cri_x)
+    let cri_y0 = floor(cri_y)
+    let cri_cx0 = cri_clip.x
+    let cri_cy0 = cri_clip.y
+    let cri_cx1 = cri_clip.x + cri_clip.width
+    let cri_cy1 = cri_clip.y + cri_clip.height
+    if cri_x0 >= cri_cx1 or cri_y0 >= cri_cy1 then
+      give cri_empty
+    end
+    let cri_x1 = cri_cx1
+    if cri_x0 <= cri_cx1 - cri_rw then
+      set cri_x1 to cri_x0 + cri_rw
+    end
+    let cri_y1 = cri_cy1
+    if cri_y0 <= cri_cy1 - cri_rh then
+      set cri_y1 to cri_y0 + cri_rh
+    end
+    let cri_left = cri_x0
+    if cri_left < cri_cx0 then
+      set cri_left to cri_cx0
+    end
+    let cri_top = cri_y0
+    if cri_top < cri_cy0 then
+      set cri_top to cri_cy0
+    end
+    let cri_right = cri_x1
+    if cri_right > cri_cx1 then
+      set cri_right to cri_cx1
+    end
+    let cri_bottom = cri_y1
+    if cri_bottom > cri_cy1 then
+      set cri_bottom to cri_cy1
+    end
+    if cri_right <= cri_left or cri_bottom <= cri_top then
+      give cri_empty
+    end
+    give {x: cri_left, y: cri_top, width: cri_right - cri_left, height: cri_bottom - cri_top}
+  end
+
+  // Overflow-safe squared-distance comparison. Coordinates/radii are scaled by
+  // their largest magnitude before squaring so huge finite inputs preserve the
+  // same inside/outside answer as unbounded geometry.
+  to dist2_within(dtw_dx, dtw_dy, dtw_r)
+    if not (is_finite_number(dtw_dx)) or not (is_finite_number(dtw_dy)) or not (is_finite_number(dtw_r)) then
+      give no
+    end
+    if dtw_r < 0 then
+      give no
+    end
+    let dtw_m = dtw_dx
+    if dtw_m < 0 then
+      set dtw_m to 0 - dtw_m
+    end
+    let dtw_ady = dtw_dy
+    if dtw_ady < 0 then
+      set dtw_ady to 0 - dtw_ady
+    end
+    if dtw_ady > dtw_m then
+      set dtw_m to dtw_ady
+    end
+    if dtw_r > dtw_m then
+      set dtw_m to dtw_r
+    end
+    if dtw_m <= 0 then
+      give yes
+    end
+    let dtw_nx = dtw_dx / dtw_m
+    let dtw_ny = dtw_dy / dtw_m
+    let dtw_nr = dtw_r / dtw_m
+    if dtw_nx * dtw_nx + dtw_ny * dtw_ny <= dtw_nr * dtw_nr then
+      give yes
+    end
+    give no
+  end
+
+  to circle_may_touch_rect(cmtr_cx, cmtr_cy, cmtr_r, cmtr_x0, cmtr_y0, cmtr_x1, cmtr_y1)
+    if cmtr_x1 < cmtr_x0 or cmtr_y1 < cmtr_y0 then
+      give no
+    end
+    let cmtr_dx = 0
+    if cmtr_cx < cmtr_x0 then
+      set cmtr_dx to cmtr_x0 - cmtr_cx
+    else
+      if cmtr_cx > cmtr_x1 then
+        set cmtr_dx to cmtr_cx - cmtr_x1
+      end
+    end
+    let cmtr_dy = 0
+    if cmtr_cy < cmtr_y0 then
+      set cmtr_dy to cmtr_y0 - cmtr_cy
+    else
+      if cmtr_cy > cmtr_y1 then
+        set cmtr_dy to cmtr_cy - cmtr_y1
+      end
+    end
+    give dist2_within(cmtr_dx, cmtr_dy, cmtr_r)
+  end
+
+  // Clip-independent rounded-rectangle point test using raw finite geometry.
+  to rounded_contains_exact(rce_px, rce_py, rce_rx, rce_ry, rce_rw, rce_rh, rce_rad)
+    if rce_rw <= 0 or rce_rh <= 0 then
+      give no
+    end
+    if rce_px < rce_rx or rce_py < rce_ry then
+      give no
+    end
+    if rce_px >= rce_rx + rce_rw or rce_py >= rce_ry + rce_rh then
+      give no
+    end
+    if rce_rad <= 0 then
+      give yes
+    end
+    let rce_cx = rce_px + 0.5
+    let rce_cy = rce_py + 0.5
+    let rce_lc = rce_rx + rce_rad
+    let rce_tc = rce_ry + rce_rad
+    let rce_rc = rce_rx + rce_rw - rce_rad
+    let rce_bc = rce_ry + rce_rh - rce_rad
+    if rce_px < rce_lc and rce_py < rce_tc then
+      if not (dist2_within(rce_cx - rce_lc, rce_cy - rce_tc, rce_rad)) then
+        give no
+      end
+    end
+    if rce_px >= rce_rc and rce_py < rce_tc then
+      if not (dist2_within(rce_cx - rce_rc, rce_cy - rce_tc, rce_rad)) then
+        give no
+      end
+    end
+    if rce_px < rce_lc and rce_py >= rce_bc then
+      if not (dist2_within(rce_cx - rce_lc, rce_cy - rce_bc, rce_rad)) then
+        give no
+      end
+    end
+    if rce_px >= rce_rc and rce_py >= rce_bc then
+      if not (dist2_within(rce_cx - rce_rc, rce_cy - rce_bc, rce_rad)) then
+        give no
+      end
+    end
+    give yes
+  end
+
+  to rounded_row_span_exact(rrs_py, rrs_rx, rrs_ry, rrs_rw, rrs_rh, rrs_rad, rrs_xmin, rrs_xmax)
+    if rrs_xmin > rrs_xmax or rrs_rw <= 0 or rrs_rh <= 0 then
+      give {ok: no, x0: 0, x1: 0}
+    end
+    let rrs_mid_x = rrs_rx + rrs_rw / 2
+    let rrs_nx = round(rrs_mid_x)
+    if not (is_finite_number(rrs_nx)) then
+      set rrs_nx to rrs_xmin
+    end
+    if rrs_nx < rrs_xmin then
+      set rrs_nx to rrs_xmin
+    end
+    if rrs_nx > rrs_xmax then
+      set rrs_nx to rrs_xmax
+    end
+    if not (rounded_contains_exact(rrs_nx, rrs_py, rrs_rx, rrs_ry, rrs_rw, rrs_rh, rrs_rad)) then
+      give {ok: no, x0: 0, x1: 0}
+    end
+    let rrs_lo = rrs_xmin
+    let rrs_hi = rrs_nx
+    while rrs_lo < rrs_hi
+      let rrs_m = floor((rrs_lo + rrs_hi) / 2)
+      if rounded_contains_exact(rrs_m, rrs_py, rrs_rx, rrs_ry, rrs_rw, rrs_rh, rrs_rad) then
+        set rrs_hi to rrs_m
+      else
+        set rrs_lo to rrs_m + 1
+      end
+    end
+    let rrs_left = rrs_lo
+    set rrs_lo to rrs_nx
+    set rrs_hi to rrs_xmax
+    while rrs_lo < rrs_hi
+      let rrs_m2 = floor((rrs_lo + rrs_hi + 1) / 2)
+      if rounded_contains_exact(rrs_m2, rrs_py, rrs_rx, rrs_ry, rrs_rw, rrs_rh, rrs_rad) then
+        set rrs_lo to rrs_m2
+      else
+        set rrs_hi to rrs_m2 - 1
+      end
+    end
+    give {ok: yes, x0: rrs_left, x1: rrs_lo + 1}
+  end
+
   // ---------------------------------------------------------------------------
   // Canvas construction and normalization
   // ---------------------------------------------------------------------------
@@ -583,14 +811,11 @@ module gui_canvas2d
   // or inputs that exceed max_bytes.
   to capability_input_bytes(gc27v_input, gc27v_max_bytes)
     if is_text(gc27v_input) then
-      if text.length(gc27v_input) > gc27v_max_bytes then
+      let gc27v_tb = bounded_text_bytes(gc27v_input, gc27v_max_bytes)
+      if gc27v_tb is nothing then
         give {ok: no, bytes: []}
       end
-      let gc27v_tb = bytes.from_text(gc27v_input)
       let gc27v_tn = length of gc27v_tb
-      if gc27v_tn > gc27v_max_bytes then
-        give {ok: no, bytes: []}
-      end
       // Canonical byte-list representation for BOTH text and byte-list inputs.
       let gc27v_tl = []
       let gc27v_ti = 0
@@ -631,6 +856,10 @@ module gui_canvas2d
   to capability_hmac(gc27h_key, gc27h_message)
     let gc27h_key_norm = capability_input_bytes(gc27h_key, CAPABILITY_MAX_KEY_BYTES)
     if not gc27h_key_norm.ok then
+      give ""
+    end
+    // Fail closed on an empty key: never emit a MAC under a zero-length key.
+    if length of gc27h_key_norm.bytes <= 0 then
       give ""
     end
     let gc27h_msg_norm = capability_input_bytes(gc27h_message, CAPABILITY_MAX_MESSAGE_BYTES)
@@ -787,44 +1016,45 @@ module gui_canvas2d
     give floor((gc100_n + TREE_CHUNK_SIZE - 1) / TREE_CHUNK_SIZE)
   end
 
+  // Length-prefixed, type-tagged canonical token for one pixel value. The
+  // codepoint length makes concatenation unambiguous even for delimiter-,
+  // newline-, or comma-containing legacy inputs.
   to pixel_token(gc100_px)
     if not (is_text(gc100_px)) then
-      give "!"
+      give "x"
     end
-    give gc100_px
+    give "s" + to_text(text.length(gc100_px)) + ":" + gc100_px
   end
 
   to chunk_payload_from_pixels(gc100_pixels, gc100_start, gc100_count)
     let gc100_out = ""
     let gc100_i = 0
     while gc100_i < gc100_count
-      if gc100_i > 0 then
-        set gc100_out to gc100_out + ","
-      end
       let gc100_px = gc100_pixels[gc100_start + gc100_i]
-      if is_text(gc100_px) then
-        set gc100_out to gc100_out + gc100_px
-      else
-        set gc100_out to gc100_out + "!"
-      end
+      set gc100_out to gc100_out + pixel_token(gc100_px)
       set gc100_i to gc100_i + 1
     end
     give gc100_out
   end
 
   to uniform_chunk_payload(gc100_count, gc100_color)
-    let gc100_tok = "!"
-    if is_text(gc100_color) then
-      set gc100_tok to gc100_color
+    if gc100_count <= 0 then
+      give ""
     end
+    let gc100_tok = pixel_token(gc100_color)
     let gc100_out = ""
-    let gc100_i = 0
-    while gc100_i < gc100_count
-      if gc100_i > 0 then
-        set gc100_out to gc100_out + ","
+    let gc100_chunk = gc100_tok
+    let gc100_remaining = gc100_count
+    while gc100_remaining > 0
+      let gc100_half = floor(gc100_remaining / 2)
+      let gc100_odd = gc100_remaining - gc100_half * 2
+      if gc100_odd == 1 then
+        set gc100_out to gc100_out + gc100_chunk
       end
-      set gc100_out to gc100_out + gc100_tok
-      set gc100_i to gc100_i + 1
+      set gc100_remaining to gc100_half
+      if gc100_remaining > 0 then
+        set gc100_chunk to gc100_chunk + gc100_chunk
+      end
     end
     give gc100_out
   end
@@ -1035,6 +1265,61 @@ module gui_canvas2d
     give yes
   end
 
+  // Verify salted internal-node consistency over the stored leaves without
+  // rescanning every pixel. Bound with canvas_pixels_tree_hash(meta.pix) this
+  // rejects leaf/pixel substitution and off-path internal-node tampering in
+  // O(tree nodes) on large edit fast paths.
+  to tree_internal_nodes_consistent_salted(gc105i_salt, gc105i_state, gc105i_n)
+    if not (tree_state_shape_valid_salted(gc105i_salt, gc105i_state, gc105i_n)) then
+      give no
+    end
+    if gc105i_n <= 0 then
+      give yes
+    end
+    let gc105i_levels = gc105i_state.levels
+    let gc105i_cur = gc105i_levels[0]
+    let gc105i_li = 0
+    while gc105i_li < length of gc105i_cur
+      let gc105i_leaf = gc105i_cur[gc105i_li]
+      if not (is_text(gc105i_leaf)) or text.length(gc105i_leaf) != 64 then
+        give no
+      end
+      set gc105i_li to gc105i_li + 1
+    end
+    let gc105i_lvl = 1
+    while gc105i_lvl < length of gc105i_levels
+      let gc105i_next = []
+      let gc105i_ci = 0
+      let gc105i_cn = length of gc105i_cur
+      while gc105i_ci < gc105i_cn
+        if gc105i_ci + 1 < gc105i_cn then
+          set gc105i_next to push(gc105i_next, node_hash_salted(gc105i_salt, gc105i_cur[gc105i_ci], gc105i_cur[gc105i_ci + 1]))
+        else
+          set gc105i_next to push(gc105i_next, gc105i_cur[gc105i_ci])
+        end
+        set gc105i_ci to gc105i_ci + 2
+      end
+      let gc105i_stored_lvl = gc105i_levels[gc105i_lvl]
+      if not (is_list(gc105i_stored_lvl)) or length of gc105i_stored_lvl != length of gc105i_next then
+        give no
+      end
+      let gc105i_ni = 0
+      while gc105i_ni < length of gc105i_next
+        let gc105i_stored_node = gc105i_stored_lvl[gc105i_ni]
+        if not (is_text(gc105i_stored_node)) or text.length(gc105i_stored_node) != 64 or not (constant_time_text_equal(gc105i_stored_node, gc105i_next[gc105i_ni])) then
+          give no
+        end
+        set gc105i_ni to gc105i_ni + 1
+      end
+      set gc105i_cur to gc105i_next
+      set gc105i_lvl to gc105i_lvl + 1
+    end
+    if length of gc105i_cur != 1 or not (constant_time_text_equal(gc105i_cur[0], gc105i_state.root)) then
+      give no
+    end
+    give yes
+  end
+
   to tree_pixels_match(gc105_state, gc105_pixels)
     give tree_pixels_match_salted(TREE_SALT, gc105_state, gc105_pixels)
   end
@@ -1138,6 +1423,10 @@ module gui_canvas2d
           set gc106_cur to node_hash(gc106_cur, gc106_right_sib)
         end
       end
+      let gc106_stored_parent = gc106_levels[gc106_lvl][gc106_parent_idx]
+      if not (is_text(gc106_stored_parent)) or text.length(gc106_stored_parent) != 64 or not (constant_time_text_equal(gc106_stored_parent, gc106_cur)) then
+        give no
+      end
       set gc106_pos to gc106_parent_idx
       set gc106_lvl to gc106_lvl + 1
     end
@@ -1185,6 +1474,109 @@ module gui_canvas2d
     end
     let gc107_top = gc107_new_levels[(length of gc107_new_levels) - 1]
     give {root: gc107_top[0], levels: gc107_new_levels}
+  end
+
+  // Batch update of multiple touched chunks. Rebuilds each level once instead
+  // of copying the full level per chunk, keeping multi-chunk paints linear in
+  // the tree size rather than quadratic in touched chunks.
+  to tree_update_chunks_salted(gc107b_salt, gc107b_state, gc107b_pixels, gc107b_chunks)
+    let gc107b_n = length of gc107b_pixels
+    if not (tree_state_shape_valid_salted(gc107b_salt, gc107b_state, gc107b_n)) then
+      give nothing
+    end
+    if gc107b_n <= 0 or length of gc107b_chunks <= 0 then
+      give gc107b_state
+    end
+    let gc107b_levels = gc107b_state.levels
+    if length of gc107b_levels <= 0 then
+      give nothing
+    end
+    let gc107b_chunk_n = chunk_count_for(gc107b_n)
+    let gc107b_old_leaves = gc107b_levels[0]
+    let gc107b_new_leaves = []
+    let gc107b_ti = 0
+    let gc107b_li = 0
+    while gc107b_li < length of gc107b_old_leaves
+      let gc107b_next_chunk = -1
+      if gc107b_ti < length of gc107b_chunks then
+        set gc107b_next_chunk to gc107b_chunks[gc107b_ti]
+      end
+      if gc107b_li == gc107b_next_chunk and gc107b_li >= 0 and gc107b_li < gc107b_chunk_n then
+        let gc107b_start = gc107b_li * TREE_CHUNK_SIZE
+        let gc107b_cnt = gc107b_n - gc107b_start
+        if gc107b_cnt > TREE_CHUNK_SIZE then
+          set gc107b_cnt to TREE_CHUNK_SIZE
+        end
+        let gc107b_payload = chunk_payload_from_pixels(gc107b_pixels, gc107b_start, gc107b_cnt)
+        set gc107b_new_leaves to push(gc107b_new_leaves, leaf_hash_salted(gc107b_salt, gc107b_li, gc107b_payload, gc107b_cnt))
+        set gc107b_ti to gc107b_ti + 1
+      else
+        set gc107b_new_leaves to push(gc107b_new_leaves, gc107b_old_leaves[gc107b_li])
+      end
+      set gc107b_li to gc107b_li + 1
+    end
+    let gc107b_new_levels = [gc107b_new_leaves]
+    let gc107b_parents = []
+    let gc107b_pi = 0
+    while gc107b_pi < length of gc107b_chunks
+      let gc107b_parent = floor(gc107b_chunks[gc107b_pi] / 2)
+      let gc107b_add_parent = yes
+      if length of gc107b_parents > 0 then
+        if gc107b_parents[(length of gc107b_parents) - 1] == gc107b_parent then
+          set gc107b_add_parent to no
+        end
+      end
+      if gc107b_add_parent then
+        set gc107b_parents to push(gc107b_parents, gc107b_parent)
+      end
+      set gc107b_pi to gc107b_pi + 1
+    end
+    let gc107b_lvl = 1
+    while gc107b_lvl < length of gc107b_levels
+      let gc107b_prev = gc107b_new_levels[gc107b_lvl - 1]
+      let gc107b_old_lvl = gc107b_levels[gc107b_lvl]
+      let gc107b_new_lvl = []
+      let gc107b_ji = 0
+      let gc107b_pidx = 0
+      while gc107b_ji < length of gc107b_old_lvl
+        let gc107b_cur_parent = -1
+        if gc107b_pidx < length of gc107b_parents then
+          set gc107b_cur_parent to gc107b_parents[gc107b_pidx]
+        end
+        if gc107b_ji == gc107b_cur_parent then
+          let gc107b_left_idx = gc107b_ji * 2
+          let gc107b_parent_hash = gc107b_prev[gc107b_left_idx]
+          if gc107b_left_idx + 1 < length of gc107b_prev then
+            set gc107b_parent_hash to node_hash_salted(gc107b_salt, gc107b_prev[gc107b_left_idx], gc107b_prev[gc107b_left_idx + 1])
+          end
+          set gc107b_new_lvl to push(gc107b_new_lvl, gc107b_parent_hash)
+          set gc107b_pidx to gc107b_pidx + 1
+        else
+          set gc107b_new_lvl to push(gc107b_new_lvl, gc107b_old_lvl[gc107b_ji])
+        end
+        set gc107b_ji to gc107b_ji + 1
+      end
+      set gc107b_new_levels to push(gc107b_new_levels, gc107b_new_lvl)
+      let gc107b_next_parents = []
+      let gc107b_npi = 0
+      while gc107b_npi < length of gc107b_parents
+        let gc107b_np = floor(gc107b_parents[gc107b_npi] / 2)
+        let gc107b_add_np = yes
+        if length of gc107b_next_parents > 0 then
+          if gc107b_next_parents[(length of gc107b_next_parents) - 1] == gc107b_np then
+            set gc107b_add_np to no
+          end
+        end
+        if gc107b_add_np then
+          set gc107b_next_parents to push(gc107b_next_parents, gc107b_np)
+        end
+        set gc107b_npi to gc107b_npi + 1
+      end
+      set gc107b_parents to gc107b_next_parents
+      set gc107b_lvl to gc107b_lvl + 1
+    end
+    let gc107b_top = gc107b_new_levels[(length of gc107b_new_levels) - 1]
+    give {root: gc107b_top[0], levels: gc107b_new_levels}
   end
 
   to insert_span_sorted(gc108_sorted, gc108_sp)
@@ -1310,6 +1702,43 @@ module gui_canvas2d
     give no
   end
 
+  to insert_chunk_sorted(gc112c_sorted, gc112c_chunk)
+    let gc112c_n = length of gc112c_sorted
+    if gc112c_n == 0 then
+      give [gc112c_chunk]
+    end
+    let gc112c_last = gc112c_sorted[gc112c_n - 1]
+    if gc112c_chunk == gc112c_last then
+      give gc112c_sorted
+    end
+    // Normalized spans are produced in ascending row/chunk order, so appends
+    // take O(1) instead of rebuilding the touched list per chunk.
+    if gc112c_chunk > gc112c_last then
+      give push(gc112c_sorted, gc112c_chunk)
+    end
+    let gc112c_out = []
+    let gc112c_inserted = no
+    let gc112c_i = 0
+    while gc112c_i < gc112c_n
+      let gc112c_cur = gc112c_sorted[gc112c_i]
+      if gc112c_cur == gc112c_chunk then
+        give gc112c_sorted
+      end
+      if not gc112c_inserted and gc112c_chunk < gc112c_cur then
+        set gc112c_out to push(gc112c_out, gc112c_chunk)
+        set gc112c_inserted to yes
+      end
+      set gc112c_out to push(gc112c_out, gc112c_cur)
+      set gc112c_i to gc112c_i + 1
+    end
+    if not gc112c_inserted then
+      set gc112c_out to push(gc112c_out, gc112c_chunk)
+    end
+    give gc112c_out
+  end
+
+  // Incremental multi-chunk digest update: only chunks touched by the
+  // normalized spans are rehashed, and only their ancestor paths are rebuilt.
   to digest_update_spans(gc112_state, gc112_old, gc112_new, gc112_width, gc112_y0, gc112_spans_rows)
     let gc112_n = length of gc112_new
     if not (tree_state_shape_valid(gc112_state, gc112_n)) then
@@ -1325,58 +1754,58 @@ module gui_canvas2d
     end
     let gc112_old_leaves = gc112_old_levels[0]
     let gc112_chunks = chunk_count_for(gc112_n)
-    let gc112_leaves = []
-    let gc112_i = 0
-    let gc112_salt = TREE_SALT
-    while gc112_i < gc112_chunks
-      let gc112_start = gc112_i * TREE_CHUNK_SIZE
-      let gc112_end = gc112_start + TREE_CHUNK_SIZE
-      if gc112_end > gc112_n then
-        set gc112_end to gc112_n
+    let gc112_touched = []
+    let gc112_r = 0
+    while gc112_r < length of gc112_rows
+      let gc112_row_spans = gc112_rows[gc112_r]
+      let gc112_y = gc112_y0 + gc112_r
+      if is_list(gc112_row_spans) and gc112_y >= 0 then
+        let gc112_si = 0
+        while gc112_si < length of gc112_row_spans
+          let gc112_sp = gc112_row_spans[gc112_si]
+          let gc112_x0 = clamp_whole(gc112_sp.x0, 0, 0, gc112_width)
+          let gc112_x1 = clamp_whole(gc112_sp.x1, 0, 0, gc112_width)
+          if gc112_x1 > gc112_x0 then
+            let gc112_g0 = gc112_y * gc112_width + gc112_x0
+            let gc112_g1 = gc112_y * gc112_width + gc112_x1 - 1
+            let gc112_c0 = floor(gc112_g0 / TREE_CHUNK_SIZE)
+            let gc112_c1 = floor(gc112_g1 / TREE_CHUNK_SIZE)
+            if gc112_c0 >= 0 and gc112_c1 < gc112_chunks then
+              let gc112_ci = gc112_c0
+              while gc112_ci <= gc112_c1
+                set gc112_touched to insert_chunk_sorted(gc112_touched, gc112_ci)
+                set gc112_ci to gc112_ci + 1
+              end
+            end
+          end
+          set gc112_si to gc112_si + 1
+        end
       end
-      let gc112_leaf = gc112_old_leaves[gc112_i]
-      if spans_touch_chunk(gc112_rows, gc112_y0, gc112_start, gc112_end, gc112_width) then
-        let gc112_cnt = gc112_end - gc112_start
-        // Verify the old chunk still matches its authenticated leaf before
-        // allowing a mutation to re-cover it with a freshly signed leaf.
-        let gc112_old_out = ""
-        let gc112_j = 0
-        while gc112_j < gc112_cnt
-          if gc112_j > 0 then
-            set gc112_old_out to gc112_old_out + ","
-          end
-          let gc112_px = gc112_old[gc112_start + gc112_j]
-          if is_text(gc112_px) then
-            set gc112_old_out to gc112_old_out + gc112_px
-          else
-            set gc112_old_out to gc112_old_out + "!"
-          end
-          set gc112_j to gc112_j + 1
-        end
-        let gc112_old_hash = hash.sha256(gc112_salt + "|L|" + to_text(gc112_i) + "|" + to_text(gc112_cnt) + "|" + gc112_old_out)
-        if not (is_text(gc112_leaf)) or text.length(gc112_leaf) != 64 or not (constant_time_text_equal(gc112_old_hash, gc112_leaf)) then
-          give nothing
-        end
-        let gc112_new_out = ""
-        let gc112_k = 0
-        while gc112_k < gc112_cnt
-          if gc112_k > 0 then
-            set gc112_new_out to gc112_new_out + ","
-          end
-          let gc112_npx = gc112_new[gc112_start + gc112_k]
-          if is_text(gc112_npx) then
-            set gc112_new_out to gc112_new_out + gc112_npx
-          else
-            set gc112_new_out to gc112_new_out + "!"
-          end
-          set gc112_k to gc112_k + 1
-        end
-        set gc112_leaf to hash.sha256(gc112_salt + "|L|" + to_text(gc112_i) + "|" + to_text(gc112_cnt) + "|" + gc112_new_out)
-      end
-      set gc112_leaves to push(gc112_leaves, gc112_leaf)
-      set gc112_i to gc112_i + 1
+      set gc112_r to gc112_r + 1
     end
-    give tree_from_leaves(gc112_leaves)
+    // Verify every touched old chunk against its authenticated leaf and path
+    // before allowing any mutation to re-cover it with a freshly signed leaf.
+    let gc112_salt = TREE_SALT
+    let gc112_ti = 0
+    while gc112_ti < length of gc112_touched
+      let gc112_chunk = gc112_touched[gc112_ti]
+      let gc112_start = gc112_chunk * TREE_CHUNK_SIZE
+      let gc112_cnt = gc112_n - gc112_start
+      if gc112_cnt > TREE_CHUNK_SIZE then
+        set gc112_cnt to TREE_CHUNK_SIZE
+      end
+      let gc112_old_out = chunk_payload_from_pixels(gc112_old, gc112_start, gc112_cnt)
+      let gc112_old_hash = leaf_hash_salted(gc112_salt, gc112_chunk, gc112_old_out, gc112_cnt)
+      let gc112_stored_leaf = gc112_old_leaves[gc112_chunk]
+      if not (is_text(gc112_stored_leaf)) or text.length(gc112_stored_leaf) != 64 or not (constant_time_text_equal(gc112_old_hash, gc112_stored_leaf)) then
+        give nothing
+      end
+      if not (tree_chunk_matches(gc112_state, gc112_old, gc112_start)) then
+        give nothing
+      end
+      set gc112_ti to gc112_ti + 1
+    end
+    give tree_update_chunks_salted(gc112_salt, gc112_state, gc112_new, gc112_touched)
   end
 
   to digest_update_box(gc113_state, gc113_old, gc113_new, gc113_width, gc113_x0, gc113_x1, gc113_y0, gc113_y1)
@@ -1389,8 +1818,26 @@ module gui_canvas2d
     give digest_update_spans(gc113_state, gc113_old, gc113_new, gc113_width, gc113_y0, gc113_rows)
   end
 
+  to canonical_pixels_text(gc114p_pixels)
+    if not (is_list(gc114p_pixels)) then
+      give nothing
+    end
+    // All authenticated/canonical pixels are either "" or fixed-width
+    // "#rrggbb" and can never contain commas, so a single native join is
+    // unambiguous and avoids per-pixel closures on million-pixel canvases.
+    let gc114p_joined = join(gc114p_pixels, ",")
+    if not (is_text(gc114p_joined)) then
+      give nothing
+    end
+    give to_text(length of gc114p_pixels) + "|" + gc114p_joined
+  end
+
   to canvas_pixels_hash(gc114p_pixels)
-    give hash.sha256("gui_canvas2d.pix.v1|" + join(gc114p_pixels, ","))
+    let gc114p_text = canonical_pixels_text(gc114p_pixels)
+    if gc114p_text is nothing then
+      give nothing
+    end
+    give hash.sha256("gui_canvas2d.pix.v3|" + gc114p_text)
   end
 
   // Canonical serialization of every Merkle-tree level. Each node must be a
@@ -1404,7 +1851,7 @@ module gui_canvas2d
     if not (is_list(gc114t_levels)) then
       give nothing
     end
-    let gc114t_out = ""
+    let gc114t_parts = []
     let gc114t_li = 0
     while gc114t_li < length of gc114t_levels
       let gc114t_lvl = gc114t_levels[gc114t_li]
@@ -1419,21 +1866,44 @@ module gui_canvas2d
         end
         set gc114t_ni to gc114t_ni + 1
       end
-      set gc114t_out to gc114t_out + to_text(length of gc114t_lvl) + ":" + join(gc114t_lvl, "") + ";"
+      set gc114t_parts to push(gc114t_parts, to_text(length of gc114t_lvl) + ":" + join(gc114t_lvl, "") + ";")
       set gc114t_li to gc114t_li + 1
     end
-    give gc114t_out
+    give join(gc114t_parts, "")
   end
 
-  // Authenticated commitment to both the exact pixel list and the complete
-  // tree state (leaves and all internal nodes). _pixmac binds this digest to
-  // canvas dimensions, tree root, capability identity, and key id.
+  // Authenticated commitment to both the exact pixel list (length-prefixed)
+  // and the complete tree state (leaves and all internal nodes). _pixmac
+  // binds this digest to canvas dimensions, tree root, capability identity,
+  // and key id.
   to canvas_pixels_tree_hash(gc114u_pixels, gc114u_tree)
     let gc114u_tree_text = tree_canonical_text(gc114u_tree)
     if gc114u_tree_text is nothing then
       give nothing
     end
-    give hash.sha256("gui_canvas2d.pixtree.v2|" + to_text(length of gc114u_pixels) + "|" + join(gc114u_pixels, ",") + "|" + gc114u_tree_text)
+    let gc114u_pix_text = canonical_pixels_text(gc114u_pixels)
+    if gc114u_pix_text is nothing then
+      give nothing
+    end
+    give hash.sha256("gui_canvas2d.pixtree.v3|" + gc114u_pix_text + "|" + gc114u_tree_text)
+  end
+
+  // O(1) tree-state commitment for large canvases. The Merkle root commits
+  // all pixel chunks via length-prefixed leaves; per-chunk path checks verify
+  // the pixels/leaves that a read or edit actually touches.
+  to canvas_tree_commitment(gc114s_count, gc114s_tree)
+    if not (is_record(gc114s_tree)) then
+      give nothing
+    end
+    let gc114s_root = gc114s_tree.root
+    if not (is_text(gc114s_root)) or text.length(gc114s_root) != 64 then
+      give nothing
+    end
+    let gc114s_levels = gc114s_tree.levels
+    if not (is_list(gc114s_levels)) then
+      give nothing
+    end
+    give hash.sha256("gui_canvas2d.treecommit.v3|" + to_text(gc114s_count) + "|" + to_text(length of gc114s_levels) + "|" + gc114s_root)
   end
 
   // Authenticate the exact pixel-list digest together with dimensions, tree
@@ -1466,9 +1936,13 @@ module gui_canvas2d
   end
 
   to clean_canvas_digest(gc117_width, gc117_height, gc117_pixels, gc117_clip, gc117_clip_stack, gc117_state)
+    // Authenticate the complete canonical pixel list together with every
+    // Merkle-tree level for all canvas sizes. This is the full-tree commitment
+    // checked before any edit/re-key can re-sign a canvas.
     let gc117_pix = canvas_pixels_tree_hash(gc117_pixels, gc117_state)
+    // Fail closed: never fall back to a weaker pixel-only digest.
     if gc117_pix is nothing then
-      set gc117_pix to canvas_pixels_hash(gc117_pixels)
+      give empty_canvas()
     end
     let gc117_cap = canvas_cap_value_with_digest_key(CAPABILITY_KEY, gc117_width, gc117_height, gc117_state.root, gc117_clip, gc117_clip_stack)
     let gc117_pixmac = canvas_pixels_mac_with_key(CAPABILITY_KEY, CAPABILITY_KEY_ID, gc117_width, gc117_height, gc117_state.root, gc117_cap, gc117_pix)
@@ -1664,12 +2138,11 @@ module gui_canvas2d
     give clean_canvas_digest(gc87_canvas.width, gc87_canvas.height, gc87_out, gc87_canvas.clip, gc87_canvas.clip_stack, gc87_state)
   end
 
-  to circle_row_span(gc88_py, gc88_fcx, gc88_fcy, gc88_r2, gc88_xmin, gc88_xmax)
+  to circle_row_span(gc88_py, gc88_fcx, gc88_fcy, gc88_r, gc88_xmin, gc88_xmax)
     if gc88_xmin > gc88_xmax then
       give {ok: no, x0: 0, x1: 0}
     end
-    let gc88_dy = gc88_py - gc88_fcy
-    if gc88_dy * gc88_dy > gc88_r2 then
+    if gc88_r < 0 then
       give {ok: no, x0: 0, x1: 0}
     end
     let gc88_nx = round(gc88_fcx)
@@ -1682,16 +2155,14 @@ module gui_canvas2d
     if gc88_nx > gc88_xmax then
       set gc88_nx to gc88_xmax
     end
-    let gc88_ndx = gc88_nx - gc88_fcx
-    if gc88_ndx * gc88_ndx + gc88_dy * gc88_dy > gc88_r2 then
+    if not (dist2_within(gc88_nx - gc88_fcx, gc88_py - gc88_fcy, gc88_r)) then
       give {ok: no, x0: 0, x1: 0}
     end
     let gc88_lo = gc88_xmin
     let gc88_hi = gc88_nx
     while gc88_lo < gc88_hi
       let gc88_mid = floor((gc88_lo + gc88_hi) / 2)
-      let gc88_mdx = gc88_mid - gc88_fcx
-      if gc88_mdx * gc88_mdx + gc88_dy * gc88_dy <= gc88_r2 then
+      if dist2_within(gc88_mid - gc88_fcx, gc88_py - gc88_fcy, gc88_r) then
         set gc88_hi to gc88_mid
       else
         set gc88_lo to gc88_mid + 1
@@ -1702,8 +2173,7 @@ module gui_canvas2d
     set gc88_hi to gc88_xmax
     while gc88_lo < gc88_hi
       let gc88_mid2 = floor((gc88_lo + gc88_hi + 1) / 2)
-      let gc88_mdx2 = gc88_mid2 - gc88_fcx
-      if gc88_mdx2 * gc88_mdx2 + gc88_dy * gc88_dy <= gc88_r2 then
+      if dist2_within(gc88_mid2 - gc88_fcx, gc88_py - gc88_fcy, gc88_r) then
         set gc88_lo to gc88_mid2
       else
         set gc88_hi to gc88_mid2 - 1
@@ -1711,7 +2181,6 @@ module gui_canvas2d
     end
     give {ok: yes, x0: gc88_left, x1: gc88_lo + 1}
   end
-
   to sanitize_pixel(gc31_px)
     if not (is_text(gc31_px)) then
       give ""
@@ -1719,10 +2188,7 @@ module gui_canvas2d
     if gc31_px == "" then
       give ""
     end
-    if text.length(gc31_px) > max_color_length_value() then
-      give ""
-    end
-    if length of bytes.from_text(gc31_px) > max_color_length_value() then
+    if bounded_text_bytes(gc31_px, max_color_length_value()) is nothing then
       give ""
     end
     if text.contains(gc31_px, ",") then
@@ -1986,6 +2452,86 @@ module gui_canvas2d
     give canvas_auth_fail()
   end
 
+  // Full authenticated pixel/tree binding: verifies the claimed pixel digest
+  // against the exact canonical pixels + complete tree state, and recomputes
+  // every leaf and salted internal node so off-path node tampering cannot
+  // survive an edit fast-path re-sign. Used by sanitize_canvas and for small
+  // canvases on every edit.
+  to canvas_pixel_tree_binding_valid_full(gcptb_canvas, gcptb_meta)
+    if not (gcptb_meta.ok) then
+      give no
+    end
+    if not (is_record(gcptb_meta.tree)) then
+      give no
+    end
+    let gcptb_n = length of gcptb_canvas.pixels
+    if gcptb_meta.pix is not nothing then
+      // Full commitment covers the exact canonical pixels and every tree
+      // level, so a tampered untouched chunk or off-path internal node cannot
+      // pass before a fresh capability is issued.
+      let gcptb_actual = canvas_pixels_tree_hash(gcptb_canvas.pixels, gcptb_meta.tree)
+      if gcptb_actual is nothing then
+        give no
+      end
+      if constant_time_text_equal(gcptb_actual, gcptb_meta.pix) then
+        give yes
+      end
+      // Compatibility fallback for older large records whose _pix held only
+      // the O(1) tree-state commitment: still verify every leaf/node/pixel.
+      if gcptb_n > FULL_BINDING_PIXEL_LIMIT then
+        let gcptb_claim = canvas_tree_commitment(gcptb_n, gcptb_meta.tree)
+        if gcptb_claim is not nothing and constant_time_text_equal(gcptb_claim, gcptb_meta.pix) then
+          if tree_pixels_match_salted(gcptb_meta.salt, gcptb_meta.tree, gcptb_canvas.pixels) then
+            give yes
+          end
+        end
+      end
+      give no
+    end
+    if not (tree_pixels_match_salted(gcptb_meta.salt, gcptb_meta.tree, gcptb_canvas.pixels)) then
+      give no
+    end
+    give yes
+  end
+
+  // Fast binding for large canvases on normal read/edit paths. It avoids
+  // scanning the whole canvas: tree shape/root and _pix/_pixmac are checked
+  // in O(1)/O(log chunks), and the actual chunk is verified against its leaf
+  // and salted root path when read or edited.
+  to canvas_pixel_tree_binding_valid_fast(gcptb_canvas, gcptb_meta)
+    if not (gcptb_meta.ok) then
+      give no
+    end
+    if not (is_record(gcptb_meta.tree)) then
+      give no
+    end
+    let gcptb_n = length of gcptb_canvas.pixels
+    if gcptb_n <= FULL_BINDING_PIXEL_LIMIT then
+      give canvas_pixel_tree_binding_valid_full(gcptb_canvas, gcptb_meta)
+    end
+    // Legacy clones without _pix/_pixmac fall back to full leaf-by-leaf
+    // verification, preserving compatibility while still rejecting tampered
+    // internal nodes before any edit can re-sign them.
+    if gcptb_meta.pix is nothing then
+      give tree_pixels_match_salted(gcptb_meta.salt, gcptb_meta.tree, gcptb_canvas.pixels)
+    end
+    let gcptb_claim = canvas_tree_commitment(gcptb_n, gcptb_meta.tree)
+    if gcptb_claim is nothing then
+      give no
+    end
+    if not (constant_time_text_equal(gcptb_claim, gcptb_meta.pix)) then
+      give no
+    end
+    give yes
+  end
+
+  to canvas_pixel_tree_binding_valid(gcptb_canvas, gcptb_meta)
+    if length of gcptb_canvas.pixels <= FULL_BINDING_PIXEL_LIMIT then
+      give canvas_pixel_tree_binding_valid_full(gcptb_canvas, gcptb_meta)
+    end
+    give canvas_pixel_tree_binding_valid_fast(gcptb_canvas, gcptb_meta)
+  end
+
   to canvas_capability_digest(gc31c_canvas)
     let gc31c_meta = canvas_verified_meta(gc31c_canvas)
     if gc31c_meta.ok then
@@ -2005,8 +2551,10 @@ module gui_canvas2d
     if canvas_meta_valid(gc31_canvas) then
       let gc31_meta = canvas_verified_meta(gc31_canvas)
       if gc31_meta.ok then
-        // Bind the authenticated tree root to the actual canonical pixels.
-        if tree_pixels_match_salted(gc31_meta.salt, gc31_meta.tree, gc31_canvas.pixels) then
+        // Explicit sanitization is the full-validation boundary: bind the
+        // authenticated tree root and pixel digest to the actual canonical
+        // pixels (including all salted internal nodes).
+        if canvas_pixel_tree_binding_valid_full(gc31_canvas, gc31_meta) then
           let gc31_clean_stack = []
           let gc31_si = 0
           while gc31_si < length of gc31_canvas.clip_stack
@@ -2094,6 +2642,9 @@ module gui_canvas2d
           if not (constant_time_text_equal(gc31r_meta.kid, CAPABILITY_KEY_ID)) then
             give sanitize_canvas(gc31r_canvas)
           end
+          // Read-only paths validate metadata/capability here; get_pixel also
+          // verifies the accessed chunk's leaf and salted ancestor path. The
+          // full canvas binding check is the explicit sanitize/edit boundary.
           let gc31r_clip = gc31r_canvas.clip
           give {width: gc31r_canvas.width, height: gc31r_canvas.height, pixels: gc31r_canvas.pixels, clip: {x: gc31r_clip.x, y: gc31r_clip.y, width: gc31r_clip.width, height: gc31r_clip.height}, clip_stack: gc31r_canvas.clip_stack, _cap: gc31r_canvas._cap, _digest: gc31r_meta.digest, _tree: gc31r_meta.tree, _pix: gc31r_meta.pix, _pixmac: gc31r_meta.pixmac, _kid: gc31r_meta.kid}
         end
@@ -2112,22 +2663,12 @@ module gui_canvas2d
       if canvas_meta_valid(gc31e_canvas) then
         let gc31e_meta = canvas_verified_meta(gc31e_canvas)
         if gc31e_meta.ok then
-          // Verify the authenticated pixel-tree binding before any mutation.
-          // Fast path: _pix commits to both pixels and tree state and _pixmac
-          // binds it to the full canvas identity. Legacy clones without _pix
-          // fall back to full leaf-by-leaf verification.
-          let gc31e_bound = no
-          if gc31e_meta.pix is not nothing then
-            let gc31e_actual = canvas_pixels_tree_hash(gc31e_canvas.pixels, gc31e_meta.tree)
-            if gc31e_actual is not nothing and constant_time_text_equal(gc31e_actual, gc31e_meta.pix) then
-              set gc31e_bound to yes
-            end
-          else
-            if tree_pixels_match_salted(gc31e_meta.salt, gc31e_meta.tree, gc31e_canvas.pixels) then
-              set gc31e_bound to yes
-            end
-          end
-          if gc31e_bound then
+          // Verify the complete authenticated pixel/tree binding before any
+          // mutation or re-signing. This intentionally scans all chunks and
+          // internal nodes so a tampered untouched chunk can never be carried
+          // forward under a freshly signed capability. Legacy clones without
+          // _pix still verify the full tree.
+          if canvas_pixel_tree_binding_valid_full(gc31e_canvas, gc31e_meta) then
             let gc31e_clip = gc31e_canvas.clip
             let gc31e_stack = []
             let gc31e_i = 0
@@ -2193,6 +2734,98 @@ module gui_canvas2d
     end
     // Never trust persisted _cap/_digest/_tree fields; strip them and rebuild.
     give sanitize_canvas({width: gc97_record.width, height: gc97_record.height, pixels: gc97_record.pixels, clip: gc97_record.clip, clip_stack: gc97_record.clip_stack})
+  end
+
+  // Canonical, length-prefixed text for an authenticated serialization
+  // envelope. The payload is exactly the public serialized record shape.
+  to serialized_canvas_payload_text(gc97p_payload)
+    if not (is_record(gc97p_payload)) then
+      give nothing
+    end
+    if not (is_finite_number(gc97p_payload.width)) or not (is_finite_number(gc97p_payload.height)) then
+      give nothing
+    end
+    if not (is_record(gc97p_payload.clip)) or not (is_list(gc97p_payload.clip_stack)) then
+      give nothing
+    end
+    let gc97p_pix_text = canonical_pixels_text(gc97p_payload.pixels)
+    if gc97p_pix_text is nothing then
+      give nothing
+    end
+    give cap_field("gui_canvas2d.wire.v1") + cap_field(to_text(gc97p_payload.width)) + cap_field(to_text(gc97p_payload.height)) + cap_field(gc97p_pix_text) + cap_rect_field(gc97p_payload.clip) + cap_stack_field(gc97p_payload.clip_stack)
+  end
+
+  to serialized_canvas_mac_with_key(gc97m_key, gc97m_kid, gc97m_payload_text)
+    give capability_hmac(gc97m_key, cap_field("gui_canvas2d.wiremac.v1") + cap_field(gc97m_kid) + gc97m_payload_text)
+  end
+
+  // Authenticated serialization transport boundary: signs the exact canonical
+  // public payload with the active capability key. Payload tampering, key id
+  // substitution, version changes, and MAC truncation fail closed on restore.
+  to serialize_canvas_authenticated(gc97a_canvas)
+    let gc97a_payload = serialize_canvas(gc97a_canvas)
+    let gc97a_text = serialized_canvas_payload_text(gc97a_payload)
+    if gc97a_text is nothing then
+      give {version: "gui_canvas2d.auth.v1", kid: CAPABILITY_KEY_ID, payload: serialize_canvas(empty_canvas()), mac: ""}
+    end
+    let gc97a_mac = serialized_canvas_mac_with_key(CAPABILITY_KEY, CAPABILITY_KEY_ID, gc97a_text)
+    give {version: "gui_canvas2d.auth.v1", kid: CAPABILITY_KEY_ID, payload: gc97a_payload, mac: gc97a_mac}
+  end
+
+  to deserialize_canvas_authenticated(gc97d_envelope)
+    if not (is_record(gc97d_envelope)) then
+      give empty_canvas()
+    end
+    if gc97d_envelope.version != "gui_canvas2d.auth.v1" then
+      give empty_canvas()
+    end
+    let gc97d_kid = gc97d_envelope.kid
+    if not (is_text(gc97d_kid)) then
+      give empty_canvas()
+    end
+    if text.length(gc97d_kid) != 64 then
+      give empty_canvas()
+    end
+    if length of bytes.from_text(gc97d_kid) != 64 then
+      give empty_canvas()
+    end
+    let gc97d_mac = gc97d_envelope.mac
+    if not (is_text(gc97d_mac)) then
+      give empty_canvas()
+    end
+    if text.length(gc97d_mac) != 64 then
+      give empty_canvas()
+    end
+    if length of bytes.from_text(gc97d_mac) != 64 then
+      give empty_canvas()
+    end
+    let gc97d_text = serialized_canvas_payload_text(gc97d_envelope.payload)
+    if gc97d_text is nothing then
+      give empty_canvas()
+    end
+    let gc97d_key = ""
+    let gc97d_found = no
+    if constant_time_text_equal(CAPABILITY_KEY_ID, gc97d_kid) then
+      set gc97d_key to CAPABILITY_KEY
+      set gc97d_found to yes
+    else
+      let gc97d_ki = 0
+      while gc97d_ki < length of KEY_STATES
+        if constant_time_text_equal(KEY_STATES[gc97d_ki].kid, gc97d_kid) then
+          set gc97d_key to KEY_STATES[gc97d_ki].key
+          set gc97d_found to yes
+        end
+        set gc97d_ki to gc97d_ki + 1
+      end
+    end
+    if not gc97d_found then
+      give empty_canvas()
+    end
+    let gc97d_expected = serialized_canvas_mac_with_key(gc97d_key, gc97d_kid, gc97d_text)
+    if not (constant_time_text_equal(gc97d_expected, gc97d_mac)) then
+      give empty_canvas()
+    end
+    give deserialize_canvas(gc97d_envelope.payload)
   end
 
   to canvas_bounds(gc32_canvas)
@@ -2416,7 +3049,10 @@ module gui_canvas2d
     if not (rect_args_are_valid(gc41_x, gc41_y, gc41_width, gc41_height)) then
       give gc41_c
     end
-    let gc41_rect = sanitize_rect({x: gc41_x, y: gc41_y, width: gc41_width, height: gc41_height})
+    let gc41_rect = clipped_rect_intersection(gc41_x, gc41_y, gc41_width, gc41_height, gc41_c.clip)
+    if gc41_rect.width <= 0 or gc41_rect.height <= 0 then
+      give gc41_c
+    end
     give paint_rect_sanitized(gc41_c, gc41_rect, gc41_col)
   end
 
@@ -2430,8 +3066,17 @@ module gui_canvas2d
     if not (rect_args_are_valid(gc42_x, gc42_y, gc42_width, gc42_height)) then
       give gc42_c
     end
-    let gc42_rect = sanitize_rect({x: gc42_x, y: gc42_y, width: gc42_width, height: gc42_height})
-    if gc42_rect.width <= 0 or gc42_rect.height <= 0 then
+    let gc42_rx = floor(gc42_x)
+    let gc42_ry = floor(gc42_y)
+    let gc42_rw = floor(gc42_width)
+    let gc42_rh = floor(gc42_height)
+    if gc42_rw <= 0 or gc42_rh <= 0 then
+      give gc42_c
+    end
+    // Bounding intersection is needed before computing far edges so overflow
+    // is impossible and fully offscreen rectangles stay no-ops.
+    let gc42_bound = clipped_rect_intersection(gc42_rx, gc42_ry, gc42_rw, gc42_rh, gc42_c.clip)
+    if gc42_bound.width <= 0 or gc42_bound.height <= 0 then
       give gc42_c
     end
     if not (is_finite_number(gc42_thickness)) then
@@ -2441,13 +3086,32 @@ module gui_canvas2d
     if gc42_t < 1 then
       give gc42_c
     end
-    if gc42_t > gc42_rect.width then
-      set gc42_t to gc42_rect.width
+    if gc42_t > gc42_rw then
+      set gc42_t to gc42_rw
     end
-    if gc42_t > gc42_rect.height then
-      set gc42_t to gc42_rect.height
+    if gc42_t > gc42_rh then
+      set gc42_t to gc42_rh
     end
-    give paint_stroke_rect_sanitized(gc42_c, gc42_rect, gc42_t, gc42_col)
+    let gc42_x1 = gc42_rx + gc42_rw
+    let gc42_y1 = gc42_ry + gc42_rh
+    let gc42_out = gc42_c
+    let gc42_top = clipped_rect_intersection(gc42_rx, gc42_ry, gc42_rw, gc42_t, gc42_out.clip)
+    if gc42_top.width > 0 and gc42_top.height > 0 then
+      set gc42_out to paint_rect_sanitized(gc42_out, gc42_top, gc42_col)
+    end
+    let gc42_bottom = clipped_rect_intersection(gc42_rx, gc42_y1 - gc42_t, gc42_rw, gc42_t, gc42_out.clip)
+    if gc42_bottom.width > 0 and gc42_bottom.height > 0 then
+      set gc42_out to paint_rect_sanitized(gc42_out, gc42_bottom, gc42_col)
+    end
+    let gc42_left = clipped_rect_intersection(gc42_rx, gc42_ry, gc42_t, gc42_rh, gc42_out.clip)
+    if gc42_left.width > 0 and gc42_left.height > 0 then
+      set gc42_out to paint_rect_sanitized(gc42_out, gc42_left, gc42_col)
+    end
+    let gc42_right = clipped_rect_intersection(gc42_x1 - gc42_t, gc42_ry, gc42_t, gc42_rh, gc42_out.clip)
+    if gc42_right.width > 0 and gc42_right.height > 0 then
+      set gc42_out to paint_rect_sanitized(gc42_out, gc42_right, gc42_col)
+    end
+    give gc42_out
   end
 
   to stroke_rect(gc43_canvas, gc43_x, gc43_y, gc43_width, gc43_height, gc43_color)
@@ -3097,24 +3761,24 @@ module gui_canvas2d
     give gc90_spans
   end
 
-  to circle_row_spans(gc91_py, gc91_fcx, gc91_fcy, gc91_r2, gc91_inner2, gc91_has_inner, gc91_xmin, gc91_xmax)
+  to circle_row_spans(gc91_py, gc91_fcx, gc91_fcy, gc91_r, gc91_inner, gc91_has_inner, gc91_xmin, gc91_xmax)
     let gc91_spans = []
-    let gc91_outer = circle_row_span(gc91_py, gc91_fcx, gc91_fcy, gc91_r2, gc91_xmin, gc91_xmax)
+    let gc91_outer = circle_row_span(gc91_py, gc91_fcx, gc91_fcy, gc91_r, gc91_xmin, gc91_xmax)
     if not gc91_outer.ok then
       give gc91_spans
     end
     if not gc91_has_inner then
       give [{x0: gc91_outer.x0, x1: gc91_outer.x1}]
     end
-    let gc91_inner = circle_row_span(gc91_py, gc91_fcx, gc91_fcy, gc91_inner2, gc91_outer.x0, gc91_outer.x1 - 1)
-    if not gc91_inner.ok then
+    let gc91_inner_span = circle_row_span(gc91_py, gc91_fcx, gc91_fcy, gc91_inner, gc91_outer.x0, gc91_outer.x1 - 1)
+    if not gc91_inner_span.ok then
       give [{x0: gc91_outer.x0, x1: gc91_outer.x1}]
     end
-    if gc91_inner.x0 > gc91_outer.x0 then
-      set gc91_spans to push(gc91_spans, {x0: gc91_outer.x0, x1: gc91_inner.x0})
+    if gc91_inner_span.x0 > gc91_outer.x0 then
+      set gc91_spans to push(gc91_spans, {x0: gc91_outer.x0, x1: gc91_inner_span.x0})
     end
-    if gc91_inner.x1 < gc91_outer.x1 then
-      set gc91_spans to push(gc91_spans, {x0: gc91_inner.x1, x1: gc91_outer.x1})
+    if gc91_inner_span.x1 < gc91_outer.x1 then
+      set gc91_spans to push(gc91_spans, {x0: gc91_inner_span.x1, x1: gc91_outer.x1})
     end
     give gc91_spans
   end
@@ -3135,58 +3799,62 @@ module gui_canvas2d
     if not (is_finite_number(gc58_radius)) then
       give gc58_c
     end
-    let gc58_rect = sanitize_rect({x: gc58_x, y: gc58_y, width: gc58_width, height: gc58_height})
-    if gc58_rect.width <= 0 or gc58_rect.height <= 0 then
+    let gc58_rx = floor(gc58_x)
+    let gc58_ry = floor(gc58_y)
+    let gc58_rw = floor(gc58_width)
+    let gc58_rh = floor(gc58_height)
+    if gc58_rw <= 0 or gc58_rh <= 0 then
       give gc58_c
     end
     if gc58_c.clip.width <= 0 or gc58_c.clip.height <= 0 then
       give gc58_c
     end
-    if gc58_rect.x >= gc58_c.clip.x + gc58_c.clip.width or gc58_rect.y >= gc58_c.clip.y + gc58_c.clip.height then
+    let gc58_bound = clipped_rect_intersection(gc58_rx, gc58_ry, gc58_rw, gc58_rh, gc58_c.clip)
+    if gc58_bound.width <= 0 or gc58_bound.height <= 0 then
       give gc58_c
     end
-    if gc58_rect.x + gc58_rect.width <= gc58_c.clip.x or gc58_rect.y + gc58_rect.height <= gc58_c.clip.y then
-      give gc58_c
-    end
-    let gc58_min_dim = gc58_rect.width
-    if gc58_rect.height < gc58_min_dim then
-      set gc58_min_dim to gc58_rect.height
+    let gc58_min_dim = gc58_rw
+    if gc58_rh < gc58_min_dim then
+      set gc58_min_dim to gc58_rh
     end
     let gc58_max_rad = floor(gc58_min_dim / 2)
-    let gc58_rad = clamp_whole(gc58_radius, 0, 0, gc58_max_rad)
-    if gc58_rad <= 0 then
-      give paint_rect_sanitized(gc58_c, gc58_rect, gc58_col)
+    let gc58_rad = floor(gc58_radius)
+    if gc58_rad < 0 then
+      set gc58_rad to 0
+    end
+    if gc58_rad > gc58_max_rad then
+      set gc58_rad to gc58_max_rad
     end
     let gc58_xmin = gc58_c.clip.x
+    if gc58_xmin < 0 then
+      set gc58_xmin to 0
+    end
     let gc58_xmax = gc58_c.clip.x + gc58_c.clip.width
     if gc58_xmax > gc58_c.width then
       set gc58_xmax to gc58_c.width
     end
-    let gc58_y0 = gc58_rect.y
-    if gc58_c.clip.y > gc58_y0 then
-      set gc58_y0 to gc58_c.clip.y
+    if gc58_xmax <= gc58_xmin then
+      give gc58_c
     end
+    let gc58_y0 = gc58_c.clip.y
     if gc58_y0 < 0 then
       set gc58_y0 to 0
     end
-    let gc58_y1 = gc58_rect.y + gc58_rect.height
-    if gc58_c.clip.y + gc58_c.clip.height < gc58_y1 then
-      set gc58_y1 to gc58_c.clip.y + gc58_c.clip.height
-    end
-    if gc58_c.height < gc58_y1 then
+    let gc58_y1 = gc58_c.clip.y + gc58_c.clip.height
+    if gc58_y1 > gc58_c.height then
       set gc58_y1 to gc58_c.height
     end
-    if gc58_y1 <= gc58_y0 or gc58_xmax <= gc58_xmin then
+    if gc58_y1 <= gc58_y0 then
       give gc58_c
     end
     let gc58_spans = []
     let gc58_i = 0
     while gc58_i < gc58_y1 - gc58_y0
       let gc58_row_y = gc58_y0 + gc58_i
-      let gc58_sp = rounded_row_span(gc58_row_y, gc58_rect.x, gc58_rect.y, gc58_rect.width, gc58_rect.height, gc58_rad)
       let gc58_row_spans = []
+      let gc58_sp = rounded_row_span_exact(gc58_row_y, gc58_rx, gc58_ry, gc58_rw, gc58_rh, gc58_rad, gc58_xmin, gc58_xmax - 1)
       if gc58_sp.ok then
-        set gc58_row_spans to add_clipped_span(gc58_row_spans, gc58_sp.x0, gc58_sp.x1, gc58_xmin, gc58_xmax)
+        set gc58_row_spans to push(gc58_row_spans, {x0: gc58_sp.x0, x1: gc58_sp.x1})
       end
       set gc58_spans to push(gc58_spans, gc58_row_spans)
       set gc58_i to gc58_i + 1
@@ -3210,8 +3878,11 @@ module gui_canvas2d
     if not (is_finite_number(gc59_radius)) then
       give gc59_c
     end
-    let gc59_rect = sanitize_rect({x: gc59_x, y: gc59_y, width: gc59_width, height: gc59_height})
-    if gc59_rect.width <= 0 or gc59_rect.height <= 0 then
+    let gc59_rx = floor(gc59_x)
+    let gc59_ry = floor(gc59_y)
+    let gc59_rw = floor(gc59_width)
+    let gc59_rh = floor(gc59_height)
+    if gc59_rw <= 0 or gc59_rh <= 0 then
       give gc59_c
     end
     if not (is_finite_number(gc59_thickness)) then
@@ -3221,31 +3892,43 @@ module gui_canvas2d
     if gc59_t < 1 then
       give gc59_c
     end
-    // Clamp thickness to the fitted rectangle before doubling it, matching
-    // stroke_rect_with and preventing gc59_t * 2 overflow for huge finite values.
-    if gc59_t > gc59_rect.width then
-      set gc59_t to gc59_rect.width
+    if gc59_t > gc59_rw then
+      set gc59_t to gc59_rw
     end
-    if gc59_t > gc59_rect.height then
-      set gc59_t to gc59_rect.height
+    if gc59_t > gc59_rh then
+      set gc59_t to gc59_rh
     end
-    let gc59_min_dim = gc59_rect.width
-    if gc59_rect.height < gc59_min_dim then
-      set gc59_min_dim to gc59_rect.height
+    if gc59_c.clip.width <= 0 or gc59_c.clip.height <= 0 then
+      give gc59_c
+    end
+    let gc59_bound = clipped_rect_intersection(gc59_rx, gc59_ry, gc59_rw, gc59_rh, gc59_c.clip)
+    if gc59_bound.width <= 0 or gc59_bound.height <= 0 then
+      give gc59_c
+    end
+    let gc59_min_dim = gc59_rw
+    if gc59_rh < gc59_min_dim then
+      set gc59_min_dim to gc59_rh
     end
     let gc59_max_rad = floor(gc59_min_dim / 2)
-    let gc59_rad = clamp_whole(gc59_radius, 0, 0, gc59_max_rad)
-    if gc59_rad <= 0 then
-      give paint_stroke_rect_sanitized(gc59_c, gc59_rect, gc59_t, gc59_col)
+    let gc59_rad = floor(gc59_radius)
+    if gc59_rad < 0 then
+      set gc59_rad to 0
     end
-    let gc59_iw = gc59_rect.width - gc59_t * 2
-    let gc59_ih = gc59_rect.height - gc59_t * 2
+    if gc59_rad > gc59_max_rad then
+      set gc59_rad to gc59_max_rad
+    end
     let gc59_has_inner = no
-    let gc59_ix = gc59_rect.x + gc59_t
-    let gc59_iy = gc59_rect.y + gc59_t
+    let gc59_ix = 0
+    let gc59_iy = 0
+    let gc59_iw = 0
+    let gc59_ih = 0
     let gc59_irad = 0
-    if gc59_iw > 0 and gc59_ih > 0 and gc59_t < gc59_rect.width and gc59_t < gc59_rect.height then
+    if gc59_t * 2 < gc59_rw and gc59_t * 2 < gc59_rh then
       set gc59_has_inner to yes
+      set gc59_ix to gc59_rx + gc59_t
+      set gc59_iy to gc59_ry + gc59_t
+      set gc59_iw to gc59_rw - gc59_t * 2
+      set gc59_ih to gc59_rh - gc59_t * 2
       let gc59_inner_min = gc59_iw
       if gc59_ih < gc59_inner_min then
         set gc59_inner_min to gc59_ih
@@ -3259,82 +3942,67 @@ module gui_canvas2d
         set gc59_irad to gc59_inner_max
       end
     end
-    if gc59_c.clip.width <= 0 or gc59_c.clip.height <= 0 then
-      give gc59_c
-    end
-    if gc59_rect.x >= gc59_c.clip.x + gc59_c.clip.width or gc59_rect.y >= gc59_c.clip.y + gc59_c.clip.height then
-      give gc59_c
-    end
-    if gc59_rect.x + gc59_rect.width <= gc59_c.clip.x or gc59_rect.y + gc59_rect.height <= gc59_c.clip.y then
-      give gc59_c
-    end
     let gc59_xmin = gc59_c.clip.x
+    if gc59_xmin < 0 then
+      set gc59_xmin to 0
+    end
     let gc59_xmax = gc59_c.clip.x + gc59_c.clip.width
     if gc59_xmax > gc59_c.width then
       set gc59_xmax to gc59_c.width
     end
-    let gc59_y0 = gc59_rect.y
-    if gc59_c.clip.y > gc59_y0 then
-      set gc59_y0 to gc59_c.clip.y
+    if gc59_xmax <= gc59_xmin then
+      give gc59_c
     end
+    let gc59_y0 = gc59_c.clip.y
     if gc59_y0 < 0 then
       set gc59_y0 to 0
     end
-    let gc59_y1 = gc59_rect.y + gc59_rect.height
-    if gc59_c.clip.y + gc59_c.clip.height < gc59_y1 then
-      set gc59_y1 to gc59_c.clip.y + gc59_c.clip.height
-    end
-    if gc59_c.height < gc59_y1 then
+    let gc59_y1 = gc59_c.clip.y + gc59_c.clip.height
+    if gc59_y1 > gc59_c.height then
       set gc59_y1 to gc59_c.height
     end
-    if gc59_y1 <= gc59_y0 or gc59_xmax <= gc59_xmin then
+    if gc59_y1 <= gc59_y0 then
       give gc59_c
     end
     let gc59_spans = []
     let gc59_i = 0
     while gc59_i < gc59_y1 - gc59_y0
       let gc59_row_y = gc59_y0 + gc59_i
-      let gc59_outer = rounded_row_span(gc59_row_y, gc59_rect.x, gc59_rect.y, gc59_rect.width, gc59_rect.height, gc59_rad)
       let gc59_row_spans = []
+      let gc59_outer = rounded_row_span_exact(gc59_row_y, gc59_rx, gc59_ry, gc59_rw, gc59_rh, gc59_rad, gc59_xmin, gc59_xmax - 1)
       if gc59_outer.ok then
-        let gc59_inner_ok = no
-        let gc59_il = 0
-        let gc59_ir = 0
         if gc59_has_inner then
-          let gc59_inner = rounded_row_span(gc59_row_y, gc59_ix, gc59_iy, gc59_iw, gc59_ih, gc59_irad)
+          let gc59_inner = rounded_row_span_exact(gc59_row_y, gc59_ix, gc59_iy, gc59_iw, gc59_ih, gc59_irad, gc59_xmin, gc59_xmax - 1)
           if gc59_inner.ok then
-            set gc59_inner_ok to yes
-            set gc59_il to gc59_inner.x0
-            set gc59_ir to gc59_inner.x1
-          end
-        end
-        if not gc59_inner_ok then
-          set gc59_row_spans to add_clipped_span(gc59_row_spans, gc59_outer.x0, gc59_outer.x1, gc59_xmin, gc59_xmax)
-        else
-          let gc59_cl = gc59_il
-          if gc59_cl < gc59_outer.x0 then
-            set gc59_cl to gc59_outer.x0
-          end
-          if gc59_cl > gc59_outer.x1 then
-            set gc59_cl to gc59_outer.x1
-          end
-          let gc59_cr = gc59_ir
-          if gc59_cr < gc59_outer.x0 then
-            set gc59_cr to gc59_outer.x0
-          end
-          if gc59_cr > gc59_outer.x1 then
-            set gc59_cr to gc59_outer.x1
-          end
-          if gc59_cr <= gc59_cl then
-            set gc59_row_spans to add_clipped_span(gc59_row_spans, gc59_outer.x0, gc59_outer.x1, gc59_xmin, gc59_xmax)
+            let gc59_cl = gc59_inner.x0
+            if gc59_cl < gc59_outer.x0 then
+              set gc59_cl to gc59_outer.x0
+            end
+            if gc59_cl > gc59_outer.x1 then
+              set gc59_cl to gc59_outer.x1
+            end
+            let gc59_cr = gc59_inner.x1
+            if gc59_cr < gc59_outer.x0 then
+              set gc59_cr to gc59_outer.x0
+            end
+            if gc59_cr > gc59_outer.x1 then
+              set gc59_cr to gc59_outer.x1
+            end
+            if gc59_cr <= gc59_cl then
+              set gc59_row_spans to push(gc59_row_spans, {x0: gc59_outer.x0, x1: gc59_outer.x1})
+            else
+              if gc59_cl > gc59_outer.x0 then
+                set gc59_row_spans to push(gc59_row_spans, {x0: gc59_outer.x0, x1: gc59_cl})
+              end
+              if gc59_cr < gc59_outer.x1 then
+                set gc59_row_spans to push(gc59_row_spans, {x0: gc59_cr, x1: gc59_outer.x1})
+              end
+            end
           else
-            if gc59_cl > gc59_outer.x0 then
-              set gc59_row_spans to add_clipped_span(gc59_row_spans, gc59_outer.x0, gc59_cl, gc59_xmin, gc59_xmax)
-            end
-            if gc59_cr < gc59_outer.x1 then
-              set gc59_row_spans to add_clipped_span(gc59_row_spans, gc59_cr, gc59_outer.x1, gc59_xmin, gc59_xmax)
-            end
+            set gc59_row_spans to push(gc59_row_spans, {x0: gc59_outer.x0, x1: gc59_outer.x1})
           end
+        else
+          set gc59_row_spans to push(gc59_row_spans, {x0: gc59_outer.x0, x1: gc59_outer.x1})
         end
       end
       set gc59_spans to push(gc59_spans, gc59_row_spans)
@@ -3373,53 +4041,40 @@ module gui_canvas2d
     if gc61_c.clip.width <= 0 or gc61_c.clip.height <= 0 then
       give gc61_c
     end
-    let gc61_fcx = clamp_float_coord(gc61_cx, 0)
-    let gc61_fcy = clamp_float_coord(gc61_cy, 0)
-    let gc61_r = sanitize_float(gc61_radius, 0, 0, max_coord_value())
-    let gc61_r2 = gc61_r * gc61_r
-    let gc61_clip_x0 = gc61_c.clip.x
-    let gc61_clip_y0 = gc61_c.clip.y
-    let gc61_clip_x1 = gc61_c.clip.x + gc61_c.clip.width
-    let gc61_clip_y1 = gc61_c.clip.y + gc61_c.clip.height
-    if floor(gc61_fcx - gc61_r) - 1 >= gc61_clip_x1 or ceil(gc61_fcx + gc61_r) + 1 < gc61_clip_x0 then
-      give gc61_c
-    end
-    if floor(gc61_fcy - gc61_r) - 1 >= gc61_clip_y1 or ceil(gc61_fcy + gc61_r) + 1 < gc61_clip_y0 then
-      give gc61_c
-    end
-    let gc61_xmin = gc61_clip_x0
+    let gc61_fcx = gc61_cx
+    let gc61_fcy = gc61_cy
+    let gc61_r = gc61_radius
+    let gc61_xmin = gc61_c.clip.x
     if gc61_xmin < 0 then
       set gc61_xmin to 0
     end
-    let gc61_xmax = gc61_clip_x1 - 1
-    if gc61_xmax >= gc61_c.width then
-      set gc61_xmax to gc61_c.width - 1
+    let gc61_xmax = gc61_c.clip.x + gc61_c.clip.width
+    if gc61_xmax > gc61_c.width then
+      set gc61_xmax to gc61_c.width
     end
-    if gc61_xmax < gc61_xmin then
+    if gc61_xmax <= gc61_xmin then
       give gc61_c
     end
-    let gc61_y0 = floor(gc61_fcy - gc61_r) - 1
-    if gc61_clip_y0 > gc61_y0 then
-      set gc61_y0 to gc61_clip_y0
-    end
+    set gc61_xmax to gc61_xmax - 1
+    let gc61_y0 = gc61_c.clip.y
     if gc61_y0 < 0 then
       set gc61_y0 to 0
     end
-    let gc61_y1 = ceil(gc61_fcy + gc61_r) + 2
-    if gc61_clip_y1 < gc61_y1 then
-      set gc61_y1 to gc61_clip_y1
-    end
-    if gc61_c.height < gc61_y1 then
+    let gc61_y1 = gc61_c.clip.y + gc61_c.clip.height
+    if gc61_y1 > gc61_c.height then
       set gc61_y1 to gc61_c.height
     end
     if gc61_y1 <= gc61_y0 then
+      give gc61_c
+    end
+    if not (circle_may_touch_rect(gc61_fcx, gc61_fcy, gc61_r, gc61_xmin, gc61_y0, gc61_xmax, gc61_y1 - 1)) then
       give gc61_c
     end
     let gc61_spans = []
     let gc61_i = 0
     while gc61_i < gc61_y1 - gc61_y0
       let gc61_row_y = gc61_y0 + gc61_i
-      let gc61_row_spans = circle_row_spans(gc61_row_y, gc61_fcx, gc61_fcy, gc61_r2, 0, no, gc61_xmin, gc61_xmax)
+      let gc61_row_spans = circle_row_spans(gc61_row_y, gc61_fcx, gc61_fcy, gc61_r, 0, no, gc61_xmin, gc61_xmax)
       set gc61_spans to push(gc61_spans, gc61_row_spans)
       set gc61_i to gc61_i + 1
     end
@@ -3454,57 +4109,43 @@ module gui_canvas2d
     if gc62_c.clip.width <= 0 or gc62_c.clip.height <= 0 then
       give gc62_c
     end
-    let gc62_fcx = clamp_float_coord(gc62_cx, 0)
-    let gc62_fcy = clamp_float_coord(gc62_cy, 0)
-    let gc62_r = sanitize_float(gc62_radius, 0, 0, max_coord_value())
-    let gc62_t = sanitize_float(gc62_thickness, 1, 0, max_coord_value())
+    let gc62_fcx = gc62_cx
+    let gc62_fcy = gc62_cy
+    let gc62_r = gc62_radius
+    let gc62_t = gc62_thickness
     let gc62_inner = gc62_r - gc62_t
     let gc62_has_inner = gc62_inner > 0
-    let gc62_r2 = gc62_r * gc62_r
-    let gc62_inner2 = gc62_inner * gc62_inner
-    let gc62_clip_x0 = gc62_c.clip.x
-    let gc62_clip_y0 = gc62_c.clip.y
-    let gc62_clip_x1 = gc62_c.clip.x + gc62_c.clip.width
-    let gc62_clip_y1 = gc62_c.clip.y + gc62_c.clip.height
-    if floor(gc62_fcx - gc62_r) - 1 >= gc62_clip_x1 or ceil(gc62_fcx + gc62_r) + 1 < gc62_clip_x0 then
-      give gc62_c
-    end
-    if floor(gc62_fcy - gc62_r) - 1 >= gc62_clip_y1 or ceil(gc62_fcy + gc62_r) + 1 < gc62_clip_y0 then
-      give gc62_c
-    end
-    let gc62_xmin = gc62_clip_x0
+    let gc62_xmin = gc62_c.clip.x
     if gc62_xmin < 0 then
       set gc62_xmin to 0
     end
-    let gc62_xmax = gc62_clip_x1 - 1
-    if gc62_xmax >= gc62_c.width then
-      set gc62_xmax to gc62_c.width - 1
+    let gc62_xmax = gc62_c.clip.x + gc62_c.clip.width
+    if gc62_xmax > gc62_c.width then
+      set gc62_xmax to gc62_c.width
     end
-    if gc62_xmax < gc62_xmin then
+    if gc62_xmax <= gc62_xmin then
       give gc62_c
     end
-    let gc62_y0 = floor(gc62_fcy - gc62_r) - 1
-    if gc62_clip_y0 > gc62_y0 then
-      set gc62_y0 to gc62_clip_y0
-    end
+    set gc62_xmax to gc62_xmax - 1
+    let gc62_y0 = gc62_c.clip.y
     if gc62_y0 < 0 then
       set gc62_y0 to 0
     end
-    let gc62_y1 = ceil(gc62_fcy + gc62_r) + 2
-    if gc62_clip_y1 < gc62_y1 then
-      set gc62_y1 to gc62_clip_y1
-    end
-    if gc62_c.height < gc62_y1 then
+    let gc62_y1 = gc62_c.clip.y + gc62_c.clip.height
+    if gc62_y1 > gc62_c.height then
       set gc62_y1 to gc62_c.height
     end
     if gc62_y1 <= gc62_y0 then
+      give gc62_c
+    end
+    if not (circle_may_touch_rect(gc62_fcx, gc62_fcy, gc62_r, gc62_xmin, gc62_y0, gc62_xmax, gc62_y1 - 1)) then
       give gc62_c
     end
     let gc62_spans = []
     let gc62_i = 0
     while gc62_i < gc62_y1 - gc62_y0
       let gc62_row_y = gc62_y0 + gc62_i
-      let gc62_row_spans = circle_row_spans(gc62_row_y, gc62_fcx, gc62_fcy, gc62_r2, gc62_inner2, gc62_has_inner, gc62_xmin, gc62_xmax)
+      let gc62_row_spans = circle_row_spans(gc62_row_y, gc62_fcx, gc62_fcy, gc62_r, gc62_inner, gc62_has_inner, gc62_xmin, gc62_xmax)
       set gc62_spans to push(gc62_spans, gc62_row_spans)
       set gc62_i to gc62_i + 1
     end
@@ -3541,84 +4182,12 @@ module gui_canvas2d
     if gc65_c.clip.width <= 0 or gc65_c.clip.height <= 0 then
       give gc65_c
     end
-    // Single-pass ring: fill radius r, leaving the interior of radius r-1
-    // untouched (matching fill_circle(r) followed by fill_circle(r-1, "")).
-    let gc65_fcx = clamp_float_coord(gc65_cx, 0)
-    let gc65_fcy = clamp_float_coord(gc65_cy, 0)
-    let gc65_r = sanitize_float(gc65_radius, 0, 0, max_coord_value())
-    if gc65_r <= 0 then
-      give gc65_c
+    let gc65_out = fill_circle(gc65_c, gc65_cx, gc65_cy, gc65_radius, gc65_color)
+    let gc65_inner = gc65_radius - 1
+    if gc65_inner >= 0 then
+      give fill_circle(gc65_out, gc65_cx, gc65_cy, gc65_inner, "")
     end
-    let gc65_inner = gc65_r - 1
-    let gc65_has_inner = gc65_inner >= 0
-    let gc65_inner2 = 0
-    if gc65_has_inner then
-      set gc65_inner2 to gc65_inner * gc65_inner
-    end
-    let gc65_r2 = gc65_r * gc65_r
-    let gc65_clip_x0 = gc65_c.clip.x
-    let gc65_clip_y0 = gc65_c.clip.y
-    let gc65_clip_x1 = gc65_c.clip.x + gc65_c.clip.width
-    let gc65_clip_y1 = gc65_c.clip.y + gc65_c.clip.height
-    if floor(gc65_fcx - gc65_r) - 1 >= gc65_clip_x1 or ceil(gc65_fcx + gc65_r) + 1 < gc65_clip_x0 then
-      give gc65_c
-    end
-    if floor(gc65_fcy - gc65_r) - 1 >= gc65_clip_y1 or ceil(gc65_fcy + gc65_r) + 1 < gc65_clip_y0 then
-      give gc65_c
-    end
-    let gc65_xmin = gc65_clip_x0
-    if gc65_xmin < 0 then
-      set gc65_xmin to 0
-    end
-    let gc65_xmax = gc65_clip_x1 - 1
-    if gc65_xmax >= gc65_c.width then
-      set gc65_xmax to gc65_c.width - 1
-    end
-    if gc65_xmax < gc65_xmin then
-      give gc65_c
-    end
-    let gc65_y0 = floor(gc65_fcy - gc65_r) - 1
-    if gc65_clip_y0 > gc65_y0 then
-      set gc65_y0 to gc65_clip_y0
-    end
-    if gc65_y0 < 0 then
-      set gc65_y0 to 0
-    end
-    let gc65_y1 = ceil(gc65_fcy + gc65_r) + 2
-    if gc65_clip_y1 < gc65_y1 then
-      set gc65_y1 to gc65_clip_y1
-    end
-    if gc65_c.height < gc65_y1 then
-      set gc65_y1 to gc65_c.height
-    end
-    if gc65_y1 <= gc65_y0 then
-      give gc65_c
-    end
-    let gc65_rows = extract_band_rows(gc65_c.pixels, gc65_c.width, gc65_c.height, gc65_y0, gc65_y1)
-    let gc65_new_rows = []
-    let gc65_i = 0
-    while gc65_i < length of gc65_rows
-      let gc65_row_y = gc65_y0 + gc65_i
-      let gc65_row = gc65_rows[gc65_i]
-      let gc65_outer_span = circle_row_span(gc65_row_y, gc65_fcx, gc65_fcy, gc65_r2, gc65_xmin, gc65_xmax)
-      if gc65_outer_span.ok then
-        set gc65_row to replace_row_spans(gc65_row, [{x0: gc65_outer_span.x0, x1: gc65_outer_span.x1}], gc65_col)
-      end
-      if gc65_has_inner then
-        let gc65_inner_span = circle_row_span(gc65_row_y, gc65_fcx, gc65_fcy, gc65_inner2, gc65_xmin, gc65_xmax)
-        if gc65_inner_span.ok then
-          set gc65_row to replace_row_spans(gc65_row, [{x0: gc65_inner_span.x0, x1: gc65_inner_span.x1}], "")
-        end
-      end
-      set gc65_new_rows to push(gc65_new_rows, gc65_row)
-      set gc65_i to gc65_i + 1
-    end
-    let gc65_out = finish_band_rows(gc65_c.pixels, gc65_c.width, gc65_c.height, gc65_y0, gc65_y1, gc65_new_rows)
-    let gc65_state = digest_update_box(gc65_c._tree, gc65_c.pixels, gc65_out, gc65_c.width, 0, gc65_c.width, gc65_y0, gc65_y1)
-    if gc65_state is nothing then
-      give empty_canvas()
-    end
-    give clean_canvas_digest(gc65_c.width, gc65_c.height, gc65_out, gc65_c.clip, gc65_c.clip_stack, gc65_state)
+    give gc65_out
   end
 
   // ---------------------------------------------------------------------------
@@ -3800,8 +4369,9 @@ module gui_canvas2d
       give no
     end
     // Keep the accepted glyph within 3 UTF-8 bytes (single BMP codepoint),
-    // which also rejects astral emoji/CJK extension glyphs.
-    if length of bytes.from_text(gc70_glyph) > 3 then
+    // which also rejects astral emoji/CJK extension glyphs. The bounded
+    // helper rejects oversized inputs before allocating their byte buffer.
+    if bounded_text_bytes(gc70_glyph, 3) is nothing then
       give no
     end
     // Combining marks and East Asian wide/fullwidth forms cannot be placed
@@ -3832,7 +4402,7 @@ module gui_canvas2d
     if text.length(gc70_value) == 0 or text.length(gc70_value) > 64 then
       give gc70_fallback
     end
-    if length of bytes.from_text(gc70_value) > 64 then
+    if bounded_text_bytes(gc70_value, 64) is nothing then
       give gc70_fallback
     end
     let gc70_scan_i = 0
@@ -3849,7 +4419,11 @@ module gui_canvas2d
     if text.grapheme_count(gc70_value) == 0 then
       give gc70_fallback
     end
-    let gc70_first = text.graphemes(gc70_value)[0]
+    let gc70_gs = text.graphemes(gc70_value)
+    if length of gc70_gs != 1 or join(gc70_gs, "") != gc70_value then
+      give gc70_fallback
+    end
+    let gc70_first = gc70_gs[0]
     if not (is_safe_tui_glyph(gc70_first)) then
       give gc70_fallback
     end
@@ -3926,12 +4500,27 @@ module gui_canvas2d
     if text.length(gc76t_target) <= 0 or text.length(gc76t_target) > 64 then
       give "custom"
     end
-    if length of bytes.from_text(gc76t_target) > 64 then
+    if bounded_text_bytes(gc76t_target, 64) is nothing then
       give "custom"
     end
     let gc76t_text = lowercase(gc76t_target)
+    // Lowercasing can expand codepoints; re-bound the normalized text before
+    // grapheme/codepoint scanning and require a complete non-empty grapheme
+    // decomposition so grapheme-less inputs cannot bypass the validation loop.
+    if bounded_text_bytes(gc76t_text, 64) is nothing then
+      give "custom"
+    end
+    if text.grapheme_count(gc76t_text) <= 0 then
+      give "custom"
+    end
     let gc76t_allowed = "abcdefghijklmnopqrstuvwxyz0123456789._-"
     let gc76t_gs = text.graphemes(gc76t_text)
+    if length of gc76t_gs <= 0 or length of gc76t_gs > 64 then
+      give "custom"
+    end
+    if join(gc76t_gs, "") != gc76t_text then
+      give "custom"
+    end
     let gc76t_i = 0
     let gc76t_prev = ""
     while gc76t_i < length of gc76t_gs
@@ -3953,6 +4542,11 @@ module gui_canvas2d
       end
       set gc76t_prev to gc76t_g
       set gc76t_i to gc76t_i + 1
+    end
+    // Final fail-closed assertion: the returned target must consist solely of
+    // the allowed ASCII grammar characters.
+    if regex.is_match(gc76t_text, "[^a-z0-9._-]") then
+      give "custom"
     end
     give gc76t_text
   end
