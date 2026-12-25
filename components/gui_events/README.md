@@ -36,4 +36,6 @@ let wasm = ge.render_wasm(root, ge.key_event("keydown", "Enter"), {width: 320, h
 
 Handlers receive `(event, context)`. Returning `nothing` leaves the event unchanged. Returning a record may set `stopped`/`stop_propagation`, `stop_immediate`, `prevent_default`/`default_prevented`, `handled`, or provide a full event patch (or `{event: patch}`). `stop_propagation` lets remaining handlers on the current node run; `stop_immediate` stops all further delivery.
 
-All state transitions are immutable and never mutate input nodes, lists, or events. Traversal depth is capped at 64 levels and visited nodes at 200000 per hit test.
+All state transitions are immutable and never mutate input nodes, lists, or events. Traversal depth is capped at 64 levels and visited nodes at 200000 per hit test. Duplicate or sanitizer-colliding node IDs fail closed for explicit target resolution. Handler patches cannot change `type` or `target` mid-dispatch.
+
+Nested `dispatch`/`render_*` calls from handlers share a depth cap (8) and CPU work budget. Zero-size overlay frames return an empty dispatch result without running handlers. TUI and WASM trace output derives delivery counts and flags from validated deliveries rather than trusting a caller-supplied `delivered_count`.
