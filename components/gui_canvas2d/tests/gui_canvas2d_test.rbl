@@ -2475,6 +2475,55 @@ test "oversized authenticated payload pixels fail closed before hashing"
   expect cv.sanitize_canvas(tag_forged).width to be 0
 end
 
+test "wide pixel lists reject oversized and non-text middle entries before join"
+  import gui_canvas2d as cv
+  let huge_px = "b"
+  let hi = 0
+  while hi < 20
+    set huge_px to huge_px + huge_px
+    set hi to hi + 1
+  end
+  expect (text.length(huge_px) > 1000000) to be yes
+  // 257-pixel list with an oversized middle entry: both raw and forged
+  // authenticated canvases must reject without joining the attacker string.
+  let base257 = cv.new_canvas_filled(257, 1, "#010203")
+  let bad257 = chain(take(base257.pixels, 128), chain([huge_px], skip(base257.pixels, 129)))
+  expect (length of bad257) to be 257
+  let raw257 = {width: 257, height: 1, pixels: bad257, clip: base257.clip, clip_stack: base257.clip_stack}
+  let cleaned257 = cv.sanitize_canvas(raw257)
+  expect cleaned257.width to be 257
+  expect cleaned257.pixels[128] to be ""
+  expect cleaned257.pixels[0] to be "#010203"
+  expect cleaned257.pixels[256] to be "#010203"
+  let forged257 = {width: 257, height: 1, pixels: bad257, clip: base257.clip, clip_stack: base257.clip_stack, _cap: base257._cap, _digest: base257._digest, _tree: base257._tree, _pix: base257._pix, _pixmac: base257._pixmac, _kid: base257._kid}
+  expect cv.sanitize_canvas(forged257).width to be 0
+  expect (cv.get_pixel(forged257, 0, 0)) to be ""
+  expect cv.set_pixel(forged257, 0, 0, "#ff0000").width to be 0
+  expect cv.serialize_canvas_authenticated(forged257).mac to be ""
+  let env257 = cv.serialize_canvas_authenticated(base257)
+  expect env257.payload.width to be 257
+  let bad_payload257 = {width: 257, height: 1, pixels: bad257, clip: base257.clip, clip_stack: base257.clip_stack}
+  let bad_env257 = {version: env257.version, kid: env257.kid, payload: bad_payload257, mac: env257.mac}
+  expect cv.deserialize_canvas_authenticated(bad_env257).width to be 0
+  // 300-pixel list with a non-text middle element must not be stringified by
+  // join into a canonical-looking payload or crash type checks.
+  let base300 = cv.new_canvas_filled(300, 1, "#010203")
+  let bad300 = chain(take(base300.pixels, 150), chain([123], skip(base300.pixels, 151)))
+  expect (length of bad300) to be 300
+  let raw300 = {width: 300, height: 1, pixels: bad300, clip: base300.clip, clip_stack: base300.clip_stack}
+  let cleaned300 = cv.sanitize_canvas(raw300)
+  expect cleaned300.width to be 300
+  expect cleaned300.pixels[150] to be ""
+  expect cleaned300.pixels[0] to be "#010203"
+  let forged300 = {width: 300, height: 1, pixels: bad300, clip: base300.clip, clip_stack: base300.clip_stack, _cap: base300._cap, _digest: base300._digest, _tree: base300._tree, _pix: base300._pix, _pixmac: base300._pixmac, _kid: base300._kid}
+  expect cv.sanitize_canvas(forged300).width to be 0
+  expect cv.serialize_canvas_authenticated(forged300).mac to be ""
+  let env300 = cv.serialize_canvas_authenticated(base300)
+  let bad_payload300 = {width: 300, height: 1, pixels: bad300, clip: base300.clip, clip_stack: base300.clip_stack}
+  let bad_env300 = {version: env300.version, kid: env300.kid, payload: bad_payload300, mac: env300.mac}
+  expect cv.deserialize_canvas_authenticated(bad_env300).width to be 0
+end
+
 test "above incremental limit every edit validates untouched chunks and off-path nodes"
   import gui_canvas2d as cv
   import hash

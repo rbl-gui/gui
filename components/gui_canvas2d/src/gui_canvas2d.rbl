@@ -116,6 +116,8 @@ module gui_canvas2d
   let KEY_EVICTED_COUNT = 0
   let KEY_EVICTED_LAST = ""
   let KEY_REJECTED_COUNT = 0
+  constant PIXEL_VALIDATION_CACHE_LIMIT to 4
+  let PIXEL_VALIDATION_CACHE = []
   constant TREE_CHUNK_SIZE to 256
   // Canvases up to this size use the full pixel+tree commitment on every
   // authenticated edit. Larger canvases use per-chunk Merkle paths plus an
@@ -1311,11 +1313,39 @@ module gui_canvas2d
     give yes
   end
 
-  // Bulk canonical pixel validation: a native join plus one anchored regex
-  // checks every entry is exactly "" or lowercase "#rrggbb", with exactly
-  // length-1 commas (so delimiter-injection payloads are rejected) and no
-  // per-pixel interpreted loop on million-pixel canvases. Returns the joined
-  // canonical text on success, or nothing on malformed/invalid input.
+  // Bounded cache of exact pixel lists already proven canonical together with
+  // their joined text. Equality verifies the full list before reuse, so an
+  // attacker cannot splice a malformed middle entry into a cached payload.
+  to pixel_cache_lookup(gc100pc_pixels, gc100pc_n)
+    let gc100pc_i = 0
+    while gc100pc_i < length of PIXEL_VALIDATION_CACHE
+      let gc100pc_entry = PIXEL_VALIDATION_CACHE[gc100pc_i]
+      if length of gc100pc_entry.pixels == gc100pc_n and gc100pc_entry.pixels == gc100pc_pixels then
+        give gc100pc_entry.joined
+      end
+      set gc100pc_i to gc100pc_i + 1
+    end
+    give nothing
+  end
+
+  to pixel_cache_store(gc100ps_pixels, gc100ps_joined)
+    let gc100ps_next = [{pixels: gc100ps_pixels, joined: gc100ps_joined}]
+    let gc100ps_i = 0
+    while gc100ps_i < length of PIXEL_VALIDATION_CACHE and gc100ps_i < PIXEL_VALIDATION_CACHE_LIMIT - 1
+      let gc100ps_entry = PIXEL_VALIDATION_CACHE[gc100ps_i]
+      set gc100ps_next to push(gc100ps_next, {pixels: gc100ps_entry.pixels, joined: gc100ps_entry.joined})
+      set gc100ps_i to gc100ps_i + 1
+    end
+    set PIXEL_VALIDATION_CACHE to gc100ps_next
+  end
+
+  // Bulk canonical pixel validation: every entry's type and length are
+  // bound-checked in a native mapped pass before any join, so an attacker cannot
+  // hide an arbitrarily large or non-text middle entry behind the first/last
+  // checks and force join to allocate the full string. The join plus anchored
+  // regex then checks every entry is exactly "" or lowercase "#rrggbb", with
+  // exactly length-1 commas (so delimiter-injection payloads are rejected).
+  // Returns the joined canonical text on success, or nothing on invalid input.
   to canonical_pixels_joined(gc100p_pixels)
     if not (is_list(gc100p_pixels)) then
       give nothing
@@ -1327,23 +1357,27 @@ module gui_canvas2d
     if gc100p_n == 0 then
       give ""
     end
-    // Reject oversized/malformed small payloads before join/hash/tree work.
-    // Large canonical lists stay on the native join+regex path so million-
-    // pixel canvas validation does not spend the interpreted step budget.
-    if gc100p_n <= 256 then
-      let gc100p_pre_i = 0
-      while gc100p_pre_i < gc100p_n
-        if not (canonical_pixel_valid(gc100p_pixels[gc100p_pre_i])) then
-          give nothing
-        end
-        set gc100p_pre_i to gc100p_pre_i + 1
-      end
-    else
-      if not (canonical_pixel_valid(gc100p_pixels[0])) or not (canonical_pixel_valid(gc100p_pixels[gc100p_n - 1])) then
-        give nothing
-      end
+    let gc100p_cached = pixel_cache_lookup(gc100p_pixels, gc100p_n)
+    if gc100p_cached is not nothing then
+      give gc100p_cached
     end
-    let gc100p_joined = join(gc100p_pixels, ",")
+    // Native mapped pass enforces per-entry text type and length before any
+    // join runs. Invalid entries collapse to "!" so neither an oversized
+    // string nor a non-text value can reach join or allocate an attacker-sized
+    // joined buffer; the anchored regex below rejects the marker.
+    let gc100p_bounded = map(gc100p_pixels, to(gc100p_pre_px)
+      if not (is_text(gc100p_pre_px)) then
+        give "!"
+      end
+      if text.length(gc100p_pre_px) > 7 then
+        give "!"
+      end
+      give gc100p_pre_px
+    end)
+    if not (is_list(gc100p_bounded)) or length of gc100p_bounded != gc100p_n then
+      give nothing
+    end
+    let gc100p_joined = join(gc100p_bounded, ",")
     if not (is_text(gc100p_joined)) then
       give nothing
     end
@@ -1359,6 +1393,7 @@ module gui_canvas2d
     if gc100p_commas != gc100p_n - 1 then
       give nothing
     end
+    pixel_cache_store(gc100p_pixels, gc100p_joined)
     give gc100p_joined
   end
 
@@ -2208,6 +2243,10 @@ module gui_canvas2d
     if gc114q_n == 0 then
       give "0|"
     end
+    let gc114q_cached = pixel_cache_lookup(gc114q_pixels, gc114q_n)
+    if gc114q_cached is not nothing then
+      give to_text(gc114q_n) + "|" + gc114q_cached
+    end
     let gc114q_joined = join(gc114q_pixels, ",")
     if not (is_text(gc114q_joined)) then
       give nothing
@@ -2215,6 +2254,7 @@ module gui_canvas2d
     if text.length(gc114q_joined) > gc114q_n * 8 - 1 then
       give nothing
     end
+    pixel_cache_store(gc114q_pixels, gc114q_joined)
     give to_text(gc114q_n) + "|" + gc114q_joined
   end
 
