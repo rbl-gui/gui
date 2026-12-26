@@ -61,9 +61,14 @@ A canvas is a plain record:
   dimensions, pixel-list length, clip bounds, stack depth, the capability, the
   `_pix`/`_pixmac` identity binding, the exact tree depth, every leaf, and
   every internal node hash against the authenticated tree before accepting a
-  canvas. Cached-digest pixel substitution, forged public markers, altered
-  clips, spliced/replayed capabilities, and cross-canvas pixel/MAC splice
-  attempts are rejected and repaired by a full sanitization pass. Read-only
+  canvas. Any record carrying authentication markers (`_cap`, `_digest`,
+  `_tree`, `_pix`, `_pixmac`, or `_kid`) that fails verification fails closed
+  to `empty_canvas()` (`0 x 0`, empty pixels) instead of allocating blank
+  attacker-sized pixels or minting fresh capabilities. Cached-digest pixel
+  substitution, forged public markers, altered clips, spliced/replayed
+  capabilities, and cross-canvas pixel/MAC splice attempts are therefore
+  rejected closed. Untrusted raw records without authentication markers are
+  canonicalized and sanitized under the active key. Read-only
   metadata queries verify dimensions/clip/capability; `get_pixel` additionally
   verifies the accessed chunk's leaf and salted ancestor path (including
   constant-time stored-node comparisons) before returning canonicalized data,
@@ -73,9 +78,9 @@ A canvas is a plain record:
   Every edit and re-key path validates the complete pixel-and-tree commitment
   (including legacy clones recomputing every salted internal node) before any
   fresh capability is issued, so tampering in a touched chunk, an untouched
-  chunk, or an off-path node fails closed and is never re-signed. `sanitize_canvas`
-  remains the explicit full-repair boundary and rejects/repairs inconsistent
-  records rather than returning them as authenticated.
+  chunk, or an off-path node fails closed and is never re-signed.
+  `sanitize_canvas` remains the explicit full-validation boundary and fails
+  closed to an empty canvas for inconsistent authenticated records.
 
 ### Capability keys and persistence boundary
 
@@ -88,11 +93,21 @@ A canvas is a plain record:
   before creating or restoring canvases to configure an explicit shared
   secret. `key` must be text or a list of 0..255 byte values encoding at least
   32 bytes (256 bits) and at most 1024 bytes; short keys such as `"a"` or
-  `[1]`, malformed octets, and oversized inputs are rejected. Text and
-  byte-list keys are stored in distinct `txt:`/`bytes:` domains so
+  `[1]`, malformed octets, oversized inputs, low-diversity keys (fewer than
+  eight distinct byte values), and short-period repeated keys are rejected.
+  Text and byte-list keys are stored in distinct `txt:`/`bytes:` domains so
   `"hex:010203"` and `[1, 2, 3]` never collide. Invalid keys return `no` and
   leave the active key unchanged. Reusing the same key deterministically
   reproduces capabilities and digests for identical pixel/clip state.
+- Exposed key ids (`kid`) are domain-separated with a fresh OS-CSPRNG salt per
+  installed key state rather than an unsalted deterministic hash of the key
+  material, so `key_state_status()` does not provide an offline-verifiable
+  oracle for guessing weak configured secrets. Canvas keyring administration
+  (`pin_canvas_key`/`unpin_canvas_key`) first verifies the canvas metadata and
+  full pixel/tree binding before changing pin state; canvas-provided `_kid`
+  text alone is never trusted. If every retained state is pinned at the
+  keyring capacity, installing or resetting a key fails closed instead of
+  evicting a live state.
 - The process keeps a bounded keyring of recent key states (latest 64). When
   the active key changes, a canvas authenticated by a retained previous key is
   not silently blanked: `sanitize_canvas`, `get_pixel`, mutating operations,
@@ -113,7 +128,12 @@ A canvas is a plain record:
   `deserialize_canvas_authenticated(envelope)`, which signs the exact canonical
   payload with the capability key (`version: "gui_canvas2d.auth.v1"`, key id,
   and HMAC-SHA256 MAC) and fails closed to an empty canvas on payload, clip,
-  version, key-id, or MAC tampering. For cross-process transfer, configure the
+  version, key-id, or MAC tampering. Large envelopes (`> 65536` pixels) sign a
+  compact manifest binding dimensions, clip metadata, canonical pixel digest,
+  and the full salted Merkle-tree commitment; deserialization verifies the MAC
+  and then rechecks every leaf/internal node against the exact payload pixels
+  before returning or re-keying a historical-key canvas, never raw
+  deserializing attacker pixels. For cross-process transfer, configure the
   same shared key on both sides so authenticated envelopes verify and reproduce
   the original capability; alternatively accept re-keying under the receiver's
   key via bare deserialization.
