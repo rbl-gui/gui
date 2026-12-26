@@ -4,6 +4,7 @@ import bytes
 module gui_events
   export is_finite_number
   export sanitize_float
+  export utf8_decode_at
   export sanitize_whole
   export sanitize_rect
   export make_rect
@@ -82,7 +83,7 @@ module gui_events
   end
 
   to max_hit_visits()
-    give 4096
+    give 200000
   end
 
   to max_batch_events()
@@ -109,15 +110,39 @@ module gui_events
     give 8
   end
 
-  let runtime_guard = {depth: 0, work: 0, last_work: 0}
+  let runtime_guard = {depth: 0, work: 0, last_work: 0, scan_work: 0}
   let run_handlers_snapshot_stack = []
   let build_dispatch_snapshot_stack = []
   let build_overlay_snapshot_stack = []
+  let build_dispatch_result_wrapper_stack = []
+  let dispatch_budget_frames = []
+  let dispatch_many_frames = []
+  let wasm_event_stream_frames = []
 
   to guard_charge(ge_guard_charge_amount)
     if runtime_guard.depth > 0 then
       set runtime_guard.work to runtime_guard.work + ge_guard_charge_amount
     end
+    set runtime_guard.scan_work to runtime_guard.scan_work + ge_guard_charge_amount
+  end
+
+  to guard_charge_text(ge_guard_charge_text_value)
+    if not (is_text(ge_guard_charge_text_value)) then
+      give 0
+    end
+    let ge_guard_charge_text_n = text.length(ge_guard_charge_text_value)
+    if ge_guard_charge_text_n <= 0 then
+      give 0
+    end
+    if ge_guard_charge_text_n > max_clamp_scan_codepoints() then
+      set ge_guard_charge_text_n to max_clamp_scan_codepoints()
+    end
+    let ge_guard_charge_text_cost = 1
+    if ge_guard_charge_text_n > max_token_length() then
+      set ge_guard_charge_text_cost to ge_guard_charge_text_n
+    end
+    guard_charge(ge_guard_charge_text_cost)
+    give ge_guard_charge_text_cost
   end
 
   to guard_work_exhausted()
@@ -183,8 +208,67 @@ module gui_events
     give 1.7976931348623157e308
   end
 
+  to max_children_per_node()
+    give 16384
+  end
+
+  to max_text_codepoints_per_grapheme()
+    give 8
+  end
+
+  to max_text_bytes_per_grapheme()
+    give 32
+  end
+
   to max_clamp_scan_codepoints()
     give max_text_length() * 16
+  end
+
+  to is_finite_number(ge_is_finite_number_value)
+    if not (is_number(ge_is_finite_number_value)) then
+      give no
+    end
+    if ge_is_finite_number_value != ge_is_finite_number_value then
+      give no
+    end
+    let ge_is_finite_number_span = ge_is_finite_number_value - ge_is_finite_number_value
+    if ge_is_finite_number_span != ge_is_finite_number_span or ge_is_finite_number_span != 0 then
+      give no
+    end
+    if ge_is_finite_number_value < 0 - max_finite_number() then
+      give no
+    end
+    if ge_is_finite_number_value > max_finite_number() then
+      give no
+    end
+    give yes
+  end
+
+  to cap_text_codepoints(ge_cap_text_codepoints_value, ge_cap_text_codepoints_grapheme_limit)
+    let ge_cap_text_codepoints_out = ge_cap_text_codepoints_value
+    if not (is_text(ge_cap_text_codepoints_out)) then
+      give ""
+    end
+    let ge_cap_text_codepoints_lim = ge_cap_text_codepoints_grapheme_limit
+    if not (is_finite_number(ge_cap_text_codepoints_lim)) then
+      set ge_cap_text_codepoints_lim to 0
+    end
+    set ge_cap_text_codepoints_lim to floor(ge_cap_text_codepoints_lim)
+    if ge_cap_text_codepoints_lim < 0 then
+      set ge_cap_text_codepoints_lim to 0
+    end
+    if ge_cap_text_codepoints_lim == 0 then
+      give ""
+    end
+    if ge_cap_text_codepoints_lim > max_clamp_scan_codepoints() then
+      set ge_cap_text_codepoints_lim to max_clamp_scan_codepoints()
+    end
+    let ge_cap_text_codepoints_cp_budget = ge_cap_text_codepoints_lim * max_text_codepoints_per_grapheme()
+    let ge_cap_text_codepoints_total = text.length(ge_cap_text_codepoints_out)
+    if ge_cap_text_codepoints_total > ge_cap_text_codepoints_cp_budget then
+      set ge_cap_text_codepoints_out to text.slice(ge_cap_text_codepoints_out, 0, ge_cap_text_codepoints_cp_budget)
+    end
+    give ge_cap_text_codepoints_out
   end
 
   to clamp_text_length(ge_clamp_text_length_value, ge_clamp_text_length_limit)
@@ -214,11 +298,11 @@ module gui_events
     let ge_clamp_text_length_gs = text.graphemes(ge_clamp_text_length_probe)
     if length of ge_clamp_text_length_gs <= ge_clamp_text_length_limit_v then
       if ge_clamp_text_length_scan >= ge_clamp_text_length_total then
-        give ge_clamp_text_length_value
+        give cap_text_codepoints(ge_clamp_text_length_value, ge_clamp_text_length_limit_v)
       end
-      give join(ge_clamp_text_length_gs, "")
+      give cap_text_codepoints(join(ge_clamp_text_length_gs, ""), ge_clamp_text_length_limit_v)
     end
-    give join(take(ge_clamp_text_length_gs, ge_clamp_text_length_limit_v), "")
+    give cap_text_codepoints(join(take(ge_clamp_text_length_gs, ge_clamp_text_length_limit_v), ""), ge_clamp_text_length_limit_v)
   end
 
   to utf8_decode_at(ge_utf8_decode_at_bytes, ge_utf8_decode_at_index)
@@ -226,19 +310,23 @@ module gui_events
     if not (is_list(ge_utf8_decode_at_bytes)) then
       give ge_utf8_decode_at_invalid
     end
+    if not (is_finite_number(ge_utf8_decode_at_index)) then
+      give ge_utf8_decode_at_invalid
+    end
+    if ge_utf8_decode_at_index != floor(ge_utf8_decode_at_index) then
+      give ge_utf8_decode_at_invalid
+    end
     let ge_utf8_decode_at_n = length of ge_utf8_decode_at_bytes
     if ge_utf8_decode_at_index < 0 or ge_utf8_decode_at_index >= ge_utf8_decode_at_n then
       give ge_utf8_decode_at_invalid
     end
     let ge_utf8_decode_at_b0 = ge_utf8_decode_at_bytes[ge_utf8_decode_at_index]
-    if not (is_number(ge_utf8_decode_at_b0)) then
+    if not (is_number(ge_utf8_decode_at_b0)) or ge_utf8_decode_at_b0 != ge_utf8_decode_at_b0 or ge_utf8_decode_at_b0 < 0 - 128 or ge_utf8_decode_at_b0 > 255 then
       give ge_utf8_decode_at_invalid
     end
+    set ge_utf8_decode_at_b0 to floor(ge_utf8_decode_at_b0)
     if ge_utf8_decode_at_b0 < 0 then
       set ge_utf8_decode_at_b0 to ge_utf8_decode_at_b0 + 256
-    end
-    if ge_utf8_decode_at_b0 < 0 or ge_utf8_decode_at_b0 > 255 then
-      give ge_utf8_decode_at_invalid
     end
     if ge_utf8_decode_at_b0 < 128 then
       give {valid: yes, cp: ge_utf8_decode_at_b0, step: 1}
@@ -248,9 +336,10 @@ module gui_events
         give ge_utf8_decode_at_invalid
       end
       let ge_utf8_decode_at_b1 = ge_utf8_decode_at_bytes[ge_utf8_decode_at_index + 1]
-      if not (is_number(ge_utf8_decode_at_b1)) then
+      if not (is_number(ge_utf8_decode_at_b1)) or ge_utf8_decode_at_b1 != ge_utf8_decode_at_b1 or ge_utf8_decode_at_b1 < 0 - 128 or ge_utf8_decode_at_b1 > 255 then
         give ge_utf8_decode_at_invalid
       end
+      set ge_utf8_decode_at_b1 to floor(ge_utf8_decode_at_b1)
       if ge_utf8_decode_at_b1 < 0 then
         set ge_utf8_decode_at_b1 to ge_utf8_decode_at_b1 + 256
       end
@@ -269,9 +358,11 @@ module gui_events
       end
       let ge_utf8_decode_at_b1 = ge_utf8_decode_at_bytes[ge_utf8_decode_at_index + 1]
       let ge_utf8_decode_at_b2 = ge_utf8_decode_at_bytes[ge_utf8_decode_at_index + 2]
-      if not (is_number(ge_utf8_decode_at_b1)) or not (is_number(ge_utf8_decode_at_b2)) then
+      if not (is_number(ge_utf8_decode_at_b1)) or ge_utf8_decode_at_b1 != ge_utf8_decode_at_b1 or ge_utf8_decode_at_b1 < 0 - 128 or ge_utf8_decode_at_b1 > 255 or not (is_number(ge_utf8_decode_at_b2)) or ge_utf8_decode_at_b2 != ge_utf8_decode_at_b2 or ge_utf8_decode_at_b2 < 0 - 128 or ge_utf8_decode_at_b2 > 255 then
         give ge_utf8_decode_at_invalid
       end
+      set ge_utf8_decode_at_b1 to floor(ge_utf8_decode_at_b1)
+      set ge_utf8_decode_at_b2 to floor(ge_utf8_decode_at_b2)
       if ge_utf8_decode_at_b1 < 0 then
         set ge_utf8_decode_at_b1 to ge_utf8_decode_at_b1 + 256
       end
@@ -312,9 +403,12 @@ module gui_events
       let ge_utf8_decode_at_b1 = ge_utf8_decode_at_bytes[ge_utf8_decode_at_index + 1]
       let ge_utf8_decode_at_b2 = ge_utf8_decode_at_bytes[ge_utf8_decode_at_index + 2]
       let ge_utf8_decode_at_b3 = ge_utf8_decode_at_bytes[ge_utf8_decode_at_index + 3]
-      if not (is_number(ge_utf8_decode_at_b1)) or not (is_number(ge_utf8_decode_at_b2)) or not (is_number(ge_utf8_decode_at_b3)) then
+      if not (is_number(ge_utf8_decode_at_b1)) or ge_utf8_decode_at_b1 != ge_utf8_decode_at_b1 or ge_utf8_decode_at_b1 < 0 - 128 or ge_utf8_decode_at_b1 > 255 or not (is_number(ge_utf8_decode_at_b2)) or ge_utf8_decode_at_b2 != ge_utf8_decode_at_b2 or ge_utf8_decode_at_b2 < 0 - 128 or ge_utf8_decode_at_b2 > 255 or not (is_number(ge_utf8_decode_at_b3)) or ge_utf8_decode_at_b3 != ge_utf8_decode_at_b3 or ge_utf8_decode_at_b3 < 0 - 128 or ge_utf8_decode_at_b3 > 255 then
         give ge_utf8_decode_at_invalid
       end
+      set ge_utf8_decode_at_b1 to floor(ge_utf8_decode_at_b1)
+      set ge_utf8_decode_at_b2 to floor(ge_utf8_decode_at_b2)
+      set ge_utf8_decode_at_b3 to floor(ge_utf8_decode_at_b3)
       if ge_utf8_decode_at_b1 < 0 then
         set ge_utf8_decode_at_b1 to ge_utf8_decode_at_b1 + 256
       end
@@ -401,6 +495,12 @@ module gui_events
     if ge_forbidden_codepoint_cp == 173 or ge_forbidden_codepoint_cp == 847 or ge_forbidden_codepoint_cp == 1564 then
       give yes
     end
+    if ge_forbidden_codepoint_cp >= 6155 and ge_forbidden_codepoint_cp <= 6157 then
+      give yes
+    end
+    if ge_forbidden_codepoint_cp == 6159 then
+      give yes
+    end
     if ge_forbidden_codepoint_cp == 4447 or ge_forbidden_codepoint_cp == 4448 or ge_forbidden_codepoint_cp == 6068 or ge_forbidden_codepoint_cp == 6069 or ge_forbidden_codepoint_cp == 6158 then
       give yes
     end
@@ -460,6 +560,12 @@ module gui_events
       give yes
     end
     if ge_soft_invisible_codepoint_cp == 173 or ge_soft_invisible_codepoint_cp == 847 or ge_soft_invisible_codepoint_cp == 1564 then
+      give yes
+    end
+    if ge_soft_invisible_codepoint_cp >= 6155 and ge_soft_invisible_codepoint_cp <= 6157 then
+      give yes
+    end
+    if ge_soft_invisible_codepoint_cp == 6159 then
       give yes
     end
     if ge_soft_invisible_codepoint_cp == 4447 or ge_soft_invisible_codepoint_cp == 4448 or ge_soft_invisible_codepoint_cp == 6068 or ge_soft_invisible_codepoint_cp == 6069 or ge_soft_invisible_codepoint_cp == 6158 then
@@ -648,26 +754,6 @@ module gui_events
     give bytes.text(ge_sanitize_text_value_out)
   end
 
-  to is_finite_number(ge_is_finite_number_value)
-    if not (is_number(ge_is_finite_number_value)) then
-      give no
-    end
-    if ge_is_finite_number_value != ge_is_finite_number_value then
-      give no
-    end
-    let ge_is_finite_number_span = ge_is_finite_number_value - ge_is_finite_number_value
-    if ge_is_finite_number_span != ge_is_finite_number_span or ge_is_finite_number_span != 0 then
-      give no
-    end
-    if ge_is_finite_number_value < 0 - max_finite_number() then
-      give no
-    end
-    if ge_is_finite_number_value > max_finite_number() then
-      give no
-    end
-    give yes
-  end
-
   to sanitize_float(ge_sanitize_float_value, ge_sanitize_float_fallback, ge_sanitize_float_least, ge_sanitize_float_most)
     let ge_sanitize_float_lo = ge_sanitize_float_least
     if not (is_finite_number(ge_sanitize_float_lo)) then
@@ -712,11 +798,7 @@ module gui_events
       set ge_sanitize_whole_hi to floor(ge_sanitize_whole_most)
     end
     if ge_sanitize_whole_has_lo == yes and ge_sanitize_whole_has_hi == yes and ge_sanitize_whole_lo > ge_sanitize_whole_hi then
-      let ge_sanitize_whole_reject = ge_sanitize_whole_fallback
-      if not (is_finite_number(ge_sanitize_whole_reject)) then
-        give 0
-      end
-      give floor(ge_sanitize_whole_reject)
+      give 0
     end
     let ge_sanitize_whole_raw = ge_sanitize_whole_value
     if not (is_finite_number(ge_sanitize_whole_raw)) then
@@ -1336,6 +1418,67 @@ module gui_events
     give no
   end
 
+  to copy_value_list(ge_copy_value_list_items)
+    let ge_copy_value_list_out = []
+    if not (is_list(ge_copy_value_list_items)) then
+      give ge_copy_value_list_out
+    end
+    let ge_copy_value_list_count = length of ge_copy_value_list_items
+    if ge_copy_value_list_count > max_children_per_node() then
+      set ge_copy_value_list_count to max_children_per_node()
+    end
+    if ge_copy_value_list_count <= 0 then
+      give ge_copy_value_list_out
+    end
+    give take(ge_copy_value_list_items, ge_copy_value_list_count)
+  end
+
+  to copy_handler_record(ge_copy_handler_record_h)
+    if not (is_record(ge_copy_handler_record_h)) then
+      give ge_copy_handler_record_h
+    end
+    give {id: ge_copy_handler_record_h.id, type: ge_copy_handler_record_h.type, phase: ge_copy_handler_record_h.phase, fn: ge_copy_handler_record_h.fn}
+  end
+
+  to copy_handler_list(ge_copy_handler_list_items)
+    let ge_copy_handler_list_out = []
+    if not (is_list(ge_copy_handler_list_items)) then
+      give ge_copy_handler_list_out
+    end
+    let ge_copy_handler_list_count = length of ge_copy_handler_list_items
+    if ge_copy_handler_list_count > max_handlers_per_node() then
+      set ge_copy_handler_list_count to max_handlers_per_node()
+    end
+    if ge_copy_handler_list_count <= 0 then
+      give ge_copy_handler_list_out
+    end
+    give take(ge_copy_handler_list_items, ge_copy_handler_list_count)
+  end
+
+  to copy_node_boundary(ge_copy_node_boundary_node)
+    if not (is_record(ge_copy_node_boundary_node)) then
+      give ge_copy_node_boundary_node
+    end
+    give {id: ge_copy_node_boundary_node.id, rect: ge_copy_node_boundary_node.rect, children: ge_copy_node_boundary_node.children, handlers: ge_copy_node_boundary_node.handlers, z: ge_copy_node_boundary_node.z, enabled: ge_copy_node_boundary_node.enabled, visible: ge_copy_node_boundary_node.visible, pointer_events: ge_copy_node_boundary_node.pointer_events, clip: ge_copy_node_boundary_node.clip}
+  end
+
+  to copy_path_boundary(ge_copy_path_boundary_path)
+    let ge_copy_path_boundary_out = []
+    if not (is_list(ge_copy_path_boundary_path)) then
+      give ge_copy_path_boundary_out
+    end
+    let ge_copy_path_boundary_count = length of ge_copy_path_boundary_path
+    if ge_copy_path_boundary_count > max_tree_depth() + 1 then
+      set ge_copy_path_boundary_count to max_tree_depth() + 1
+    end
+    let ge_copy_path_boundary_i = 0
+    while ge_copy_path_boundary_i < ge_copy_path_boundary_count
+      set ge_copy_path_boundary_out to push(ge_copy_path_boundary_out, copy_node_boundary(ge_copy_path_boundary_path[ge_copy_path_boundary_i]))
+      set ge_copy_path_boundary_i to ge_copy_path_boundary_i + 1
+    end
+    give ge_copy_path_boundary_out
+  end
+
   to node_id(ge_node_id_node)
     if not (is_record(ge_node_id_node)) then
       give ""
@@ -1364,7 +1507,7 @@ module gui_events
       give []
     end
     if is_list(ge_node_children_node.children) then
-      give ge_node_children_node.children
+      give copy_value_list(ge_node_children_node.children)
     end
     give []
   end
@@ -1374,7 +1517,7 @@ module gui_events
       give []
     end
     if is_list(ge_node_handlers_node.handlers) then
-      give ge_node_handlers_node.handlers
+      give copy_handler_list(ge_node_handlers_node.handlers)
     end
     give []
   end
@@ -1400,15 +1543,16 @@ module gui_events
     end
     let ge_make_node_nchildren = []
     if is_list(ge_make_node_opts.children) then
-      set ge_make_node_nchildren to ge_make_node_opts.children
+      let ge_make_node_raw_kids = ge_make_node_opts.children
+      let ge_make_node_kid_count = length of ge_make_node_raw_kids
+      if ge_make_node_kid_count > max_children_per_node() then
+        set ge_make_node_kid_count to max_children_per_node()
+      end
+      if ge_make_node_kid_count > 0 then
+        set ge_make_node_nchildren to take(ge_make_node_raw_kids, ge_make_node_kid_count)
+      end
     end
-    let ge_make_node_nhandlers = []
-    if is_list(ge_make_node_opts.handlers) then
-      set ge_make_node_nhandlers to ge_make_node_opts.handlers
-    end
-    if length of ge_make_node_nhandlers > max_handlers_per_node() then
-      set ge_make_node_nhandlers to take(ge_make_node_nhandlers, max_handlers_per_node())
-    end
+    let ge_make_node_nhandlers = copy_handler_list(ge_make_node_opts.handlers)
     let ge_make_node_nz = sanitize_float(ge_make_node_opts.z, 0, 0 - max_extent(), max_extent())
     let ge_make_node_nenabled = yes
     if ge_make_node_opts.enabled == no or ge_make_node_opts.disabled == yes then
@@ -1529,24 +1673,6 @@ module gui_events
       end
       give [ge_sort_hits_hits[1], ge_sort_hits_hits[0]]
     end
-    if ge_sort_hits_count > 8 then
-      let ge_sort_hits_wrapped = []
-      let ge_sort_hits_wrap_i = 0
-      while ge_sort_hits_wrap_i < ge_sort_hits_count
-        let ge_sort_hits_wrap_hit = ge_sort_hits_hits[ge_sort_hits_wrap_i]
-        set ge_sort_hits_wrapped to push(ge_sort_hits_wrapped, {ge_sort_key_o: 0 - ge_sort_hits_wrap_hit.order, ge_sort_key_z: 0 - ge_sort_hits_wrap_hit.z, ge_hit: ge_sort_hits_wrap_hit})
-        set ge_sort_hits_wrap_i to ge_sort_hits_wrap_i + 1
-      end
-      let ge_sort_hits_by_order = sort(ge_sort_hits_wrapped, "ge_sort_key_o")
-      let ge_sort_hits_by_both = sort(ge_sort_hits_by_order, "ge_sort_key_z")
-      let ge_sort_hits_result = []
-      let ge_sort_hits_unwrap_i = 0
-      while ge_sort_hits_unwrap_i < ge_sort_hits_count
-        set ge_sort_hits_result to push(ge_sort_hits_result, ge_sort_hits_by_both[ge_sort_hits_unwrap_i].ge_hit)
-        set ge_sort_hits_unwrap_i to ge_sort_hits_unwrap_i + 1
-      end
-      give ge_sort_hits_result
-    end
     let ge_sort_hits_current = ge_sort_hits_hits
     let ge_sort_hits_width = 1
     while ge_sort_hits_width < ge_sort_hits_count
@@ -1636,20 +1762,19 @@ module gui_events
     if not (is_record(ge_hit_test_all_root)) then
       give ge_hit_test_all_out
     end
-    let ge_hit_test_all_frame0 = {node: ge_hit_test_all_root, path: [], parent_z: 0, depth: 0, has_clip: no, clip: {x: 0, y: 0, width: 0, height: 0}, next: 0 - 1}
-    let ge_hit_test_all_stack = [ge_hit_test_all_frame0]
+    let ge_hit_test_all_frame0 = {node: ge_hit_test_all_root, path: [], parent_z: 0, depth: 0, has_clip: no, clip: {x: 0, y: 0, width: 0, height: 0}}
+    let ge_hit_test_all_stack = {frame: ge_hit_test_all_frame0, tail: nothing}
     let ge_hit_test_all_stack_count = 1
     let ge_hit_test_all_out_count = 0
-    let ge_hit_test_all_pos = 0
     let ge_hit_test_all_visit = 0
     let ge_hit_test_all_work = 0
-    let ge_hit_test_all_capped = no
-    while ge_hit_test_all_pos >= 0
+    while ge_hit_test_all_stack != nothing
       if ge_hit_test_all_visit >= max_hit_visits() or ge_hit_test_all_work >= max_hit_work() or guard_work_exhausted() == yes then
-        set ge_hit_test_all_capped to yes
-        set ge_hit_test_all_pos to 0 - 1
+        set ge_hit_test_all_stack to nothing
       else
-        let ge_hit_test_all_frame = ge_hit_test_all_stack[ge_hit_test_all_pos]
+        let ge_hit_test_all_frame = ge_hit_test_all_stack.frame
+        set ge_hit_test_all_stack to ge_hit_test_all_stack.tail
+        set ge_hit_test_all_stack_count to ge_hit_test_all_stack_count - 1
         let ge_hit_test_all_node = ge_hit_test_all_frame.node
         let ge_hit_test_all_skip_node = no
         if not (is_record(ge_hit_test_all_node)) then
@@ -1676,7 +1801,6 @@ module gui_events
             set ge_hit_test_all_skip_node to yes
           end
         end
-        let ge_hit_test_all_next_pos = ge_hit_test_all_frame.next
         if ge_hit_test_all_skip_node == no then
           let ge_hit_test_all_npath = push(ge_hit_test_all_frame.path, ge_hit_test_all_node)
           let ge_hit_test_all_rect = sanitize_rect(ge_hit_test_all_node.rect)
@@ -1686,13 +1810,34 @@ module gui_events
           set ge_hit_test_all_work to ge_hit_test_all_work + 1
           guard_charge(1)
           let ge_hit_test_all_npe = "auto"
-          if is_text(ge_hit_test_all_node.pointer_events) then
-            let ge_hit_test_all_clean_pe = sanitize_text_value(ge_hit_test_all_node.pointer_events, max_token_length())
-            if text.grapheme_count(ge_hit_test_all_clean_pe) > 0 then
-              set ge_hit_test_all_npe to ge_hit_test_all_clean_pe
+          let ge_hit_test_all_pe_raw = ge_hit_test_all_node.pointer_events
+          if ge_hit_test_all_pe_raw == "auto" or ge_hit_test_all_pe_raw == "none" then
+            guard_charge(1)
+            set ge_hit_test_all_work to ge_hit_test_all_work + 1
+            set ge_hit_test_all_npe to ge_hit_test_all_pe_raw
+          else
+            if is_text(ge_hit_test_all_pe_raw) then
+              let ge_hit_test_all_pe_cost = guard_charge_text(ge_hit_test_all_pe_raw)
+              if ge_hit_test_all_pe_cost < 1 then
+                guard_charge(1)
+                set ge_hit_test_all_pe_cost to 1
+              end
+              set ge_hit_test_all_work to ge_hit_test_all_work + ge_hit_test_all_pe_cost
+              let ge_hit_test_all_clean_pe = sanitize_text_value(ge_hit_test_all_pe_raw, max_token_length())
+              if text.grapheme_count(ge_hit_test_all_clean_pe) > 0 then
+                set ge_hit_test_all_npe to ge_hit_test_all_clean_pe
+              end
             end
           end
           if ge_hit_test_all_npe != "none" and rect_contains(ge_hit_test_all_rect, ge_hit_test_all_x, ge_hit_test_all_y) then
+            let ge_hit_test_all_id_cost = guard_charge_text(ge_hit_test_all_node.id)
+            if is_number(ge_hit_test_all_node.id) then
+              let ge_hit_test_all_id_text_cost = guard_charge_text(to_text(ge_hit_test_all_node.id))
+              if ge_hit_test_all_id_text_cost > ge_hit_test_all_id_cost then
+                set ge_hit_test_all_id_cost to ge_hit_test_all_id_text_cost
+              end
+            end
+            set ge_hit_test_all_work to ge_hit_test_all_work + ge_hit_test_all_id_cost
             let ge_hit_test_all_cand = {node: ge_hit_test_all_node, id: node_id(ge_hit_test_all_node), path: ge_hit_test_all_npath, x: ge_hit_test_all_x, y: ge_hit_test_all_y, local_x: ge_hit_test_all_x - ge_hit_test_all_rect.x, local_y: ge_hit_test_all_y - ge_hit_test_all_rect.y, z: ge_hit_test_all_eff_z, order: ge_hit_test_all_visit}
             let ge_hit_test_all_cap = max_hit_results()
             let ge_hit_test_all_buffer_cap = ge_hit_test_all_cap * 2
@@ -1723,33 +1868,27 @@ module gui_events
           let ge_hit_test_all_kids = ge_hit_test_all_node.children
           if is_list(ge_hit_test_all_kids) then
             let ge_hit_test_all_kcount = length of ge_hit_test_all_kids
+            if ge_hit_test_all_kcount > max_children_per_node() then
+              set ge_hit_test_all_kcount to max_children_per_node()
+            end
             if ge_hit_test_all_kcount > 0 then
-              if ge_hit_test_all_stack_count + ge_hit_test_all_kcount > max_hit_visits() then
-                set ge_hit_test_all_capped to yes
-                set ge_hit_test_all_pos to 0 - 1
-                set ge_hit_test_all_next_pos to 0 - 1
-              else
-                let ge_hit_test_all_ki = ge_hit_test_all_kcount - 1
+              let ge_hit_test_all_room = max_hit_visits() - ge_hit_test_all_visit - ge_hit_test_all_stack_count
+              if ge_hit_test_all_room > ge_hit_test_all_kcount then
+                set ge_hit_test_all_room to ge_hit_test_all_kcount
+              end
+              if ge_hit_test_all_room > 0 then
+                let ge_hit_test_all_ki = ge_hit_test_all_room - 1
                 while ge_hit_test_all_ki >= 0
-                  let ge_hit_test_all_child_next = ge_hit_test_all_frame.next
-                  if ge_hit_test_all_ki < ge_hit_test_all_kcount - 1 then
-                    set ge_hit_test_all_child_next to ge_hit_test_all_stack_count - 1
-                  end
-                  let ge_hit_test_all_child_frame = {node: ge_hit_test_all_kids[ge_hit_test_all_ki], path: ge_hit_test_all_npath, parent_z: ge_hit_test_all_eff_z, depth: ge_hit_test_all_frame.depth + 1, has_clip: ge_hit_test_all_child_has, clip: ge_hit_test_all_child_clip, next: ge_hit_test_all_child_next}
-                  set ge_hit_test_all_stack to push(ge_hit_test_all_stack, ge_hit_test_all_child_frame)
+                  let ge_hit_test_all_child_frame = {node: ge_hit_test_all_kids[ge_hit_test_all_ki], path: ge_hit_test_all_npath, parent_z: ge_hit_test_all_eff_z, depth: ge_hit_test_all_frame.depth + 1, has_clip: ge_hit_test_all_child_has, clip: ge_hit_test_all_child_clip}
+                  set ge_hit_test_all_stack to {frame: ge_hit_test_all_child_frame, tail: ge_hit_test_all_stack}
                   set ge_hit_test_all_stack_count to ge_hit_test_all_stack_count + 1
                   set ge_hit_test_all_ki to ge_hit_test_all_ki - 1
                 end
-                set ge_hit_test_all_next_pos to ge_hit_test_all_stack_count - 1
               end
             end
           end
         end
-        set ge_hit_test_all_pos to ge_hit_test_all_next_pos
       end
-    end
-    if ge_hit_test_all_capped == yes then
-      give []
     end
     if ge_hit_test_all_out_count > max_hit_results() then
       let ge_hit_test_all_final_sorted = sort_hits(ge_hit_test_all_out)
@@ -1805,33 +1944,40 @@ module gui_events
     if text.grapheme_count(ge_tree_find_path_target_text) == 0 then
       give ge_tree_find_path_result
     end
-    let ge_tree_find_path_frame0 = {node: ge_tree_find_path_root, path: [], depth: 0, next: 0 - 1}
-    let ge_tree_find_path_stack = [ge_tree_find_path_frame0]
+    let ge_tree_find_path_frame0 = {node: ge_tree_find_path_root, path: [], depth: 0}
+    let ge_tree_find_path_stack = {frame: ge_tree_find_path_frame0, tail: nothing}
     let ge_tree_find_path_stack_count = 1
-    let ge_tree_find_path_pos = 0
     let ge_tree_find_path_visit = 0
+    let ge_tree_find_path_work = 0
     let ge_tree_find_path_found = no
     let ge_tree_find_path_ambiguous = no
-    let ge_tree_find_path_capped = no
-    while ge_tree_find_path_pos >= 0 and ge_tree_find_path_ambiguous == no and ge_tree_find_path_capped == no
-      if ge_tree_find_path_visit >= max_hit_visits() or guard_work_exhausted() == yes then
-        set ge_tree_find_path_capped to yes
-        set ge_tree_find_path_result to []
-        set ge_tree_find_path_pos to 0 - 1
+    while ge_tree_find_path_stack != nothing and ge_tree_find_path_ambiguous == no
+      if ge_tree_find_path_visit >= max_hit_visits() or ge_tree_find_path_work >= max_hit_work() or guard_work_exhausted() == yes then
+        set ge_tree_find_path_stack to nothing
       else
-        let ge_tree_find_path_frame = ge_tree_find_path_stack[ge_tree_find_path_pos]
+        let ge_tree_find_path_frame = ge_tree_find_path_stack.frame
+        set ge_tree_find_path_stack to ge_tree_find_path_stack.tail
+        set ge_tree_find_path_stack_count to ge_tree_find_path_stack_count - 1
         let ge_tree_find_path_node = ge_tree_find_path_frame.node
-        let ge_tree_find_path_next_pos = ge_tree_find_path_frame.next
         if is_record(ge_tree_find_path_node) then
           if ge_tree_find_path_frame.depth <= max_tree_depth() then
             set ge_tree_find_path_visit to ge_tree_find_path_visit + 1
             guard_charge(1)
+            set ge_tree_find_path_work to ge_tree_find_path_work + 1
+            if is_text(ge_tree_find_path_node.id) then
+              let ge_tree_find_path_id_cost = guard_charge_text(ge_tree_find_path_node.id)
+              set ge_tree_find_path_work to ge_tree_find_path_work + ge_tree_find_path_id_cost
+            end
+            if is_number(ge_tree_find_path_node.id) then
+              let ge_tree_find_path_id_cost_n = guard_charge_text(to_text(ge_tree_find_path_node.id))
+              set ge_tree_find_path_work to ge_tree_find_path_work + ge_tree_find_path_id_cost_n
+            end
             let ge_tree_find_path_npath = push(ge_tree_find_path_frame.path, ge_tree_find_path_node)
             if node_id(ge_tree_find_path_node) == ge_tree_find_path_target_text then
               if ge_tree_find_path_found == yes then
                 set ge_tree_find_path_ambiguous to yes
                 set ge_tree_find_path_result to []
-                set ge_tree_find_path_pos to 0 - 1
+                set ge_tree_find_path_stack to nothing
               else
                 set ge_tree_find_path_result to ge_tree_find_path_npath
                 set ge_tree_find_path_found to yes
@@ -1841,37 +1987,31 @@ module gui_events
               let ge_tree_find_path_kids = ge_tree_find_path_node.children
               if is_list(ge_tree_find_path_kids) then
                 let ge_tree_find_path_kcount = length of ge_tree_find_path_kids
+                if ge_tree_find_path_kcount > max_children_per_node() then
+                  set ge_tree_find_path_kcount to max_children_per_node()
+                end
                 if ge_tree_find_path_kcount > 0 then
-                  if ge_tree_find_path_stack_count + ge_tree_find_path_kcount > max_hit_visits() then
-                    set ge_tree_find_path_capped to yes
-                    set ge_tree_find_path_result to []
-                    set ge_tree_find_path_pos to 0 - 1
-                    set ge_tree_find_path_next_pos to 0 - 1
-                  else
-                    let ge_tree_find_path_ki = ge_tree_find_path_kcount - 1
+                  let ge_tree_find_path_room = max_hit_visits() - ge_tree_find_path_visit - ge_tree_find_path_stack_count
+                  if ge_tree_find_path_room > ge_tree_find_path_kcount then
+                    set ge_tree_find_path_room to ge_tree_find_path_kcount
+                  end
+                  if ge_tree_find_path_room > 0 then
+                    let ge_tree_find_path_ki = ge_tree_find_path_room - 1
                     while ge_tree_find_path_ki >= 0
-                      let ge_tree_find_path_child_next = ge_tree_find_path_frame.next
-                      if ge_tree_find_path_ki < ge_tree_find_path_kcount - 1 then
-                        set ge_tree_find_path_child_next to ge_tree_find_path_stack_count - 1
-                      end
-                      let ge_tree_find_path_child_frame = {node: ge_tree_find_path_kids[ge_tree_find_path_ki], path: ge_tree_find_path_npath, depth: ge_tree_find_path_frame.depth + 1, next: ge_tree_find_path_child_next}
-                      set ge_tree_find_path_stack to push(ge_tree_find_path_stack, ge_tree_find_path_child_frame)
+                      let ge_tree_find_path_child_frame = {node: ge_tree_find_path_kids[ge_tree_find_path_ki], path: ge_tree_find_path_npath, depth: ge_tree_find_path_frame.depth + 1}
+                      set ge_tree_find_path_stack to {frame: ge_tree_find_path_child_frame, tail: ge_tree_find_path_stack}
                       set ge_tree_find_path_stack_count to ge_tree_find_path_stack_count + 1
                       set ge_tree_find_path_ki to ge_tree_find_path_ki - 1
                     end
-                    set ge_tree_find_path_next_pos to ge_tree_find_path_stack_count - 1
                   end
                 end
               end
             end
           end
         end
-        if ge_tree_find_path_ambiguous == no then
-          set ge_tree_find_path_pos to ge_tree_find_path_next_pos
-        end
       end
     end
-    if ge_tree_find_path_ambiguous == yes or ge_tree_find_path_capped == yes then
+    if ge_tree_find_path_ambiguous == yes then
       give []
     end
     give ge_tree_find_path_result
@@ -1895,20 +2035,18 @@ module gui_events
       give 0
     end
     let ge_tree_depth_best = 0
-    let ge_tree_depth_frame0 = {node: ge_tree_depth_root, depth: 0, next: 0 - 1}
-    let ge_tree_depth_stack = [ge_tree_depth_frame0]
+    let ge_tree_depth_frame0 = {node: ge_tree_depth_root, depth: 0}
+    let ge_tree_depth_stack = {frame: ge_tree_depth_frame0, tail: nothing}
     let ge_tree_depth_stack_count = 1
-    let ge_tree_depth_pos = 0
     let ge_tree_depth_visit = 0
-    let ge_tree_depth_capped = no
-    while ge_tree_depth_pos >= 0
+    while ge_tree_depth_stack != nothing
       if ge_tree_depth_visit >= max_hit_visits() or guard_work_exhausted() == yes then
-        set ge_tree_depth_capped to yes
-        set ge_tree_depth_pos to 0 - 1
+        set ge_tree_depth_stack to nothing
       else
-        let ge_tree_depth_frame = ge_tree_depth_stack[ge_tree_depth_pos]
+        let ge_tree_depth_frame = ge_tree_depth_stack.frame
+        set ge_tree_depth_stack to ge_tree_depth_stack.tail
+        set ge_tree_depth_stack_count to ge_tree_depth_stack_count - 1
         let ge_tree_depth_node = ge_tree_depth_frame.node
-        let ge_tree_depth_next_pos = ge_tree_depth_frame.next
         if is_record(ge_tree_depth_node) then
           set ge_tree_depth_visit to ge_tree_depth_visit + 1
           guard_charge(1)
@@ -1921,24 +2059,22 @@ module gui_events
             let ge_tree_depth_kids = ge_tree_depth_node.children
             if is_list(ge_tree_depth_kids) then
               let ge_tree_depth_kcount = length of ge_tree_depth_kids
+              if ge_tree_depth_kcount > max_children_per_node() then
+                set ge_tree_depth_kcount to max_children_per_node()
+              end
               if ge_tree_depth_kcount > 0 then
-                if ge_tree_depth_stack_count + ge_tree_depth_kcount > max_hit_visits() then
-                  set ge_tree_depth_capped to yes
-                  set ge_tree_depth_pos to 0 - 1
-                  set ge_tree_depth_next_pos to 0 - 1
-                else
-                  let ge_tree_depth_ki = ge_tree_depth_kcount - 1
+                let ge_tree_depth_room = max_hit_visits() - ge_tree_depth_visit - ge_tree_depth_stack_count
+                if ge_tree_depth_room > ge_tree_depth_kcount then
+                  set ge_tree_depth_room to ge_tree_depth_kcount
+                end
+                if ge_tree_depth_room > 0 then
+                  let ge_tree_depth_ki = ge_tree_depth_room - 1
                   while ge_tree_depth_ki >= 0
-                    let ge_tree_depth_child_next = ge_tree_depth_frame.next
-                    if ge_tree_depth_ki < ge_tree_depth_kcount - 1 then
-                      set ge_tree_depth_child_next to ge_tree_depth_stack_count - 1
-                    end
-                    let ge_tree_depth_child_frame = {node: ge_tree_depth_kids[ge_tree_depth_ki], depth: ge_tree_depth_d + 1, next: ge_tree_depth_child_next}
-                    set ge_tree_depth_stack to push(ge_tree_depth_stack, ge_tree_depth_child_frame)
+                    let ge_tree_depth_child_frame = {node: ge_tree_depth_kids[ge_tree_depth_ki], depth: ge_tree_depth_nd}
+                    set ge_tree_depth_stack to {frame: ge_tree_depth_child_frame, tail: ge_tree_depth_stack}
                     set ge_tree_depth_stack_count to ge_tree_depth_stack_count + 1
                     set ge_tree_depth_ki to ge_tree_depth_ki - 1
                   end
-                  set ge_tree_depth_next_pos to ge_tree_depth_stack_count - 1
                 end
               end
             end
@@ -1946,11 +2082,7 @@ module gui_events
             set ge_tree_depth_best to max_tree_depth()
           end
         end
-        set ge_tree_depth_pos to ge_tree_depth_next_pos
       end
-    end
-    if ge_tree_depth_capped == yes then
-      give 0
     end
     give ge_tree_depth_best
   end
@@ -2181,11 +2313,11 @@ module gui_events
       if ge_run_node_handlers_active == yes and length of ge_run_node_handlers_out < ge_run_node_handlers_cap then
         let ge_run_node_handlers_h = ge_run_node_handlers_hs[ge_run_node_handlers_i]
         if handler_matches(ge_run_node_handlers_h, ge_run_node_handlers_cur_ev.type, ge_run_node_handlers_phase) then
-          let ge_run_node_handlers_ctx = {node: ge_run_node_handlers_node, node_id: node_id(ge_run_node_handlers_node), target_id: ge_run_node_handlers_target_id, phase: ge_run_node_handlers_phase, path: ge_run_node_handlers_path, root: ge_run_node_handlers_root, event: ge_run_node_handlers_cur_ev, call_order: ge_run_node_handlers_order, handler: ge_run_node_handlers_h}
+          let ge_run_node_handlers_ctx = {node: copy_node_boundary(ge_run_node_handlers_node), node_id: node_id(ge_run_node_handlers_node), target_id: ge_run_node_handlers_target_id, phase: ge_run_node_handlers_phase, path: copy_value_list(ge_run_node_handlers_path), root: ge_run_node_handlers_root, event: ge_run_node_handlers_cur_ev, call_order: ge_run_node_handlers_order, handler: copy_handler_record(ge_run_node_handlers_h)}
           let ge_run_node_handlers_callback = ge_run_node_handlers_h.fn
           let ge_run_node_handlers_ok = yes
           let ge_run_node_handlers_result = nothing
-          let ge_run_node_handlers_snap = {out: ge_run_node_handlers_out, cur_ev: ge_run_node_handlers_cur_ev, order: ge_run_node_handlers_order, i: ge_run_node_handlers_i, active: ge_run_node_handlers_active, hcount: ge_run_node_handlers_hcount, cap: ge_run_node_handlers_cap, hs: ge_run_node_handlers_hs, h: ge_run_node_handlers_h}
+          let ge_run_node_handlers_snap = {node: ge_run_node_handlers_node, ev: ge_run_node_handlers_ev, phase: ge_run_node_handlers_phase, delivered: ge_run_node_handlers_delivered, call_order: ge_run_node_handlers_call_order, path: copy_value_list(ge_run_node_handlers_path), root: ge_run_node_handlers_root, target_id: ge_run_node_handlers_target_id, budget: ge_run_node_handlers_budget, out: ge_run_node_handlers_out, cur_ev: ge_run_node_handlers_cur_ev, order: ge_run_node_handlers_order, i: ge_run_node_handlers_i, active: ge_run_node_handlers_active, hcount: ge_run_node_handlers_hcount, cap: ge_run_node_handlers_cap, hs: ge_run_node_handlers_hs, h: ge_run_node_handlers_h}
           set run_handlers_snapshot_stack to push(run_handlers_snapshot_stack, ge_run_node_handlers_snap)
           try
             set ge_run_node_handlers_result to ge_run_node_handlers_callback(ge_run_node_handlers_cur_ev, ge_run_node_handlers_ctx)
@@ -2196,6 +2328,15 @@ module gui_events
           let ge_run_node_handlers_snap_len = length of run_handlers_snapshot_stack
           let ge_run_node_handlers_restore = run_handlers_snapshot_stack[ge_run_node_handlers_snap_len - 1]
           set run_handlers_snapshot_stack to take(run_handlers_snapshot_stack, ge_run_node_handlers_snap_len - 1)
+          set ge_run_node_handlers_node to ge_run_node_handlers_restore.node
+          set ge_run_node_handlers_ev to ge_run_node_handlers_restore.ev
+          set ge_run_node_handlers_phase to ge_run_node_handlers_restore.phase
+          set ge_run_node_handlers_delivered to ge_run_node_handlers_restore.delivered
+          set ge_run_node_handlers_call_order to ge_run_node_handlers_restore.call_order
+          set ge_run_node_handlers_path to ge_run_node_handlers_restore.path
+          set ge_run_node_handlers_root to ge_run_node_handlers_restore.root
+          set ge_run_node_handlers_target_id to ge_run_node_handlers_restore.target_id
+          set ge_run_node_handlers_budget to ge_run_node_handlers_restore.budget
           set ge_run_node_handlers_out to ge_run_node_handlers_restore.out
           set ge_run_node_handlers_cur_ev to ge_run_node_handlers_restore.cur_ev
           set ge_run_node_handlers_order to ge_run_node_handlers_restore.order
@@ -2236,6 +2377,10 @@ module gui_events
       give no
     end
     if is_text(ge_node_accepts_events_node.pointer_events) then
+      let ge_node_accepts_events_pe_cost = guard_charge_text(ge_node_accepts_events_node.pointer_events)
+      if ge_node_accepts_events_pe_cost < 1 then
+        guard_charge(1)
+      end
       let ge_node_accepts_events_pe = sanitize_text_value(ge_node_accepts_events_node.pointer_events, max_token_length())
       if ge_node_accepts_events_pe == "none" then
         give no
@@ -2269,18 +2414,20 @@ module gui_events
             if ge_resolve_target_pn.enabled == no or ge_resolve_target_pn.disabled == yes then
               set ge_resolve_target_state_ok to no
             end
+            if is_text(ge_resolve_target_pn.pointer_events) then
+              let ge_resolve_target_ancestor_pe_cost = guard_charge_text(ge_resolve_target_pn.pointer_events)
+              if ge_resolve_target_ancestor_pe_cost < 1 then
+                guard_charge(1)
+              end
+              let ge_resolve_target_pn_pe = sanitize_text_value(ge_resolve_target_pn.pointer_events, max_token_length())
+              if ge_resolve_target_pn_pe == "none" then
+                set ge_resolve_target_state_ok to no
+              end
+            end
           end
           set ge_resolve_target_pi to ge_resolve_target_pi + 1
         end
         let ge_resolve_target_tnode = ge_resolve_target_p[(length of ge_resolve_target_p) - 1]
-        if is_record(ge_resolve_target_tnode) then
-          if is_text(ge_resolve_target_tnode.pointer_events) then
-            let ge_resolve_target_pe = sanitize_text_value(ge_resolve_target_tnode.pointer_events, max_token_length())
-            if ge_resolve_target_pe == "none" then
-              set ge_resolve_target_state_ok to no
-            end
-          end
-        end
         if ge_resolve_target_state_ok == yes then
           let ge_resolve_target_hit = {found: yes, id: node_id(ge_resolve_target_tnode), node: ge_resolve_target_tnode, path: ge_resolve_target_p, ids: path_ids(ge_resolve_target_p), hits: [], x: ge_resolve_target_ev.x, y: ge_resolve_target_ev.y, local_x: nothing, local_y: nothing, z: 0}
           give {path: ge_resolve_target_p, hit: ge_resolve_target_hit, source: "explicit"}
@@ -2305,6 +2452,28 @@ module gui_events
   end
 
   to build_dispatch_result(ge_build_dispatch_result_root, ge_build_dispatch_result_ev, ge_build_dispatch_result_resolved, ge_build_dispatch_result_budget)
+    let ge_build_dispatch_result_snap_base = length of build_dispatch_snapshot_stack
+    let ge_build_dispatch_result_out = nothing
+    let ge_build_dispatch_result_ok = yes
+    let ge_build_dispatch_result_wrap = {snap_base: ge_build_dispatch_result_snap_base}
+    set build_dispatch_result_wrapper_stack to push(build_dispatch_result_wrapper_stack, ge_build_dispatch_result_wrap)
+    try
+      set ge_build_dispatch_result_out to build_dispatch_result_inner(ge_build_dispatch_result_root, ge_build_dispatch_result_ev, ge_build_dispatch_result_resolved, ge_build_dispatch_result_budget)
+      set ge_build_dispatch_result_ok to yes
+    catch ge_build_dispatch_result_err
+      set ge_build_dispatch_result_ok to no
+    end
+    let ge_build_dispatch_result_wrap_len = length of build_dispatch_result_wrapper_stack
+    let ge_build_dispatch_result_wrap_restore = build_dispatch_result_wrapper_stack[ge_build_dispatch_result_wrap_len - 1]
+    set build_dispatch_result_wrapper_stack to take(build_dispatch_result_wrapper_stack, ge_build_dispatch_result_wrap_len - 1)
+    set build_dispatch_snapshot_stack to take(build_dispatch_snapshot_stack, ge_build_dispatch_result_wrap_restore.snap_base)
+    if ge_build_dispatch_result_ok == yes then
+      give ge_build_dispatch_result_out
+    end
+    give 1 / 0
+  end
+
+  to build_dispatch_result_inner(ge_build_dispatch_result_root, ge_build_dispatch_result_ev, ge_build_dispatch_result_resolved, ge_build_dispatch_result_budget)
     if length of ge_build_dispatch_result_resolved.path == 0 then
       give {event: ge_build_dispatch_result_ev, target: nothing, target_id: "", path: [], path_ids: [], hit: ge_build_dispatch_result_resolved.hit, target_source: ge_build_dispatch_result_resolved.source, delivered: [], delivered_count: 0, stopped: ge_build_dispatch_result_ev.propagation_stopped, stop_immediate: ge_build_dispatch_result_ev.stop_immediate, default_prevented: ge_build_dispatch_result_ev.default_prevented, handled: ge_build_dispatch_result_ev.handled}
     end
@@ -2318,55 +2487,110 @@ module gui_events
     let ge_build_dispatch_result_i = 0
     while ge_build_dispatch_result_i < ge_build_dispatch_result_tindex
       if ge_build_dispatch_result_cur_ev.propagation_stopped == no and ge_build_dispatch_result_cur_ev.stop_immediate == no and length of node_handlers(ge_build_dispatch_result_path[ge_build_dispatch_result_i]) > 0 then
-        let ge_build_dispatch_result_snap_c = {path: ge_build_dispatch_result_path, target_node: ge_build_dispatch_result_target_node, target_id: ge_build_dispatch_result_target_id, cur_ev: ge_build_dispatch_result_cur_ev, delivered: ge_build_dispatch_result_delivered, call_order: ge_build_dispatch_result_call_order, tindex: ge_build_dispatch_result_tindex, i: ge_build_dispatch_result_i}
+        let ge_build_dispatch_result_snap_c = {root: ge_build_dispatch_result_root, ev: ge_build_dispatch_result_ev, resolved: ge_build_dispatch_result_resolved, budget: ge_build_dispatch_result_budget, path: copy_value_list(ge_build_dispatch_result_path), target_node: copy_node_boundary(ge_build_dispatch_result_target_node), target_id: ge_build_dispatch_result_target_id, cur_ev: ge_build_dispatch_result_cur_ev, delivered: copy_value_list(ge_build_dispatch_result_delivered), call_order: ge_build_dispatch_result_call_order, tindex: ge_build_dispatch_result_tindex, i: ge_build_dispatch_result_i}
         set build_dispatch_snapshot_stack to push(build_dispatch_snapshot_stack, ge_build_dispatch_result_snap_c)
-        let ge_build_dispatch_result_rres = run_node_handlers(ge_build_dispatch_result_path[ge_build_dispatch_result_i], ge_build_dispatch_result_cur_ev, "capture", ge_build_dispatch_result_delivered, ge_build_dispatch_result_call_order, ge_build_dispatch_result_path, ge_build_dispatch_result_root, ge_build_dispatch_result_target_id, ge_build_dispatch_result_budget)
+        let ge_build_dispatch_result_rres_c = nothing
+        let ge_build_dispatch_result_run_c_ok = yes
+        try
+          set ge_build_dispatch_result_rres_c to run_node_handlers(ge_build_dispatch_result_path[ge_build_dispatch_result_i], ge_build_dispatch_result_cur_ev, "capture", ge_build_dispatch_result_delivered, ge_build_dispatch_result_call_order, ge_build_dispatch_result_path, ge_build_dispatch_result_root, ge_build_dispatch_result_target_id, ge_build_dispatch_result_budget)
+          set ge_build_dispatch_result_run_c_ok to yes
+        catch ge_build_dispatch_result_run_c_err
+          set ge_build_dispatch_result_run_c_ok to no
+        end
         let ge_build_dispatch_result_snap_c_len = length of build_dispatch_snapshot_stack
         let ge_build_dispatch_result_restore_c = build_dispatch_snapshot_stack[ge_build_dispatch_result_snap_c_len - 1]
         set build_dispatch_snapshot_stack to take(build_dispatch_snapshot_stack, ge_build_dispatch_result_snap_c_len - 1)
+        set ge_build_dispatch_result_root to ge_build_dispatch_result_restore_c.root
+        set ge_build_dispatch_result_ev to ge_build_dispatch_result_restore_c.ev
+        set ge_build_dispatch_result_resolved to ge_build_dispatch_result_restore_c.resolved
+        set ge_build_dispatch_result_budget to ge_build_dispatch_result_restore_c.budget
         set ge_build_dispatch_result_path to ge_build_dispatch_result_restore_c.path
         set ge_build_dispatch_result_target_node to ge_build_dispatch_result_restore_c.target_node
         set ge_build_dispatch_result_target_id to ge_build_dispatch_result_restore_c.target_id
-        set ge_build_dispatch_result_cur_ev to ge_build_dispatch_result_rres.event
-        set ge_build_dispatch_result_delivered to ge_build_dispatch_result_rres.delivered
-        set ge_build_dispatch_result_call_order to ge_build_dispatch_result_rres.call_order
+        set ge_build_dispatch_result_cur_ev to ge_build_dispatch_result_restore_c.cur_ev
+        set ge_build_dispatch_result_delivered to ge_build_dispatch_result_restore_c.delivered
+        set ge_build_dispatch_result_call_order to ge_build_dispatch_result_restore_c.call_order
+        set ge_build_dispatch_result_tindex to ge_build_dispatch_result_restore_c.tindex
+        set ge_build_dispatch_result_i to ge_build_dispatch_result_restore_c.i
+        if ge_build_dispatch_result_run_c_ok == no then
+          give 1 / 0
+        end
+        set ge_build_dispatch_result_cur_ev to ge_build_dispatch_result_rres_c.event
+        set ge_build_dispatch_result_delivered to ge_build_dispatch_result_rres_c.delivered
+        set ge_build_dispatch_result_call_order to ge_build_dispatch_result_rres_c.call_order
       end
       set ge_build_dispatch_result_i to ge_build_dispatch_result_i + 1
     end
     if ge_build_dispatch_result_cur_ev.propagation_stopped == no and ge_build_dispatch_result_cur_ev.stop_immediate == no and length of node_handlers(ge_build_dispatch_result_target_node) > 0 then
-      let ge_build_dispatch_result_snap_t = {path: ge_build_dispatch_result_path, target_node: ge_build_dispatch_result_target_node, target_id: ge_build_dispatch_result_target_id, cur_ev: ge_build_dispatch_result_cur_ev, delivered: ge_build_dispatch_result_delivered, call_order: ge_build_dispatch_result_call_order, tindex: ge_build_dispatch_result_tindex, i: ge_build_dispatch_result_i}
+      let ge_build_dispatch_result_snap_t = {root: ge_build_dispatch_result_root, ev: ge_build_dispatch_result_ev, resolved: ge_build_dispatch_result_resolved, budget: ge_build_dispatch_result_budget, path: copy_value_list(ge_build_dispatch_result_path), target_node: copy_node_boundary(ge_build_dispatch_result_target_node), target_id: ge_build_dispatch_result_target_id, cur_ev: ge_build_dispatch_result_cur_ev, delivered: copy_value_list(ge_build_dispatch_result_delivered), call_order: ge_build_dispatch_result_call_order, tindex: ge_build_dispatch_result_tindex, i: ge_build_dispatch_result_i}
       set build_dispatch_snapshot_stack to push(build_dispatch_snapshot_stack, ge_build_dispatch_result_snap_t)
-      let ge_build_dispatch_result_tres = run_node_handlers(ge_build_dispatch_result_target_node, ge_build_dispatch_result_cur_ev, "target", ge_build_dispatch_result_delivered, ge_build_dispatch_result_call_order, ge_build_dispatch_result_path, ge_build_dispatch_result_root, ge_build_dispatch_result_target_id, ge_build_dispatch_result_budget)
+      let ge_build_dispatch_result_rres_t = nothing
+      let ge_build_dispatch_result_run_t_ok = yes
+      try
+        set ge_build_dispatch_result_rres_t to run_node_handlers(ge_build_dispatch_result_target_node, ge_build_dispatch_result_cur_ev, "target", ge_build_dispatch_result_delivered, ge_build_dispatch_result_call_order, ge_build_dispatch_result_path, ge_build_dispatch_result_root, ge_build_dispatch_result_target_id, ge_build_dispatch_result_budget)
+        set ge_build_dispatch_result_run_t_ok to yes
+      catch ge_build_dispatch_result_run_t_err
+        set ge_build_dispatch_result_run_t_ok to no
+      end
       let ge_build_dispatch_result_snap_t_len = length of build_dispatch_snapshot_stack
       let ge_build_dispatch_result_restore_t = build_dispatch_snapshot_stack[ge_build_dispatch_result_snap_t_len - 1]
       set build_dispatch_snapshot_stack to take(build_dispatch_snapshot_stack, ge_build_dispatch_result_snap_t_len - 1)
+      set ge_build_dispatch_result_root to ge_build_dispatch_result_restore_t.root
+      set ge_build_dispatch_result_ev to ge_build_dispatch_result_restore_t.ev
+      set ge_build_dispatch_result_resolved to ge_build_dispatch_result_restore_t.resolved
+      set ge_build_dispatch_result_budget to ge_build_dispatch_result_restore_t.budget
       set ge_build_dispatch_result_path to ge_build_dispatch_result_restore_t.path
       set ge_build_dispatch_result_target_node to ge_build_dispatch_result_restore_t.target_node
       set ge_build_dispatch_result_target_id to ge_build_dispatch_result_restore_t.target_id
-      set ge_build_dispatch_result_cur_ev to ge_build_dispatch_result_tres.event
-      set ge_build_dispatch_result_delivered to ge_build_dispatch_result_tres.delivered
-      set ge_build_dispatch_result_call_order to ge_build_dispatch_result_tres.call_order
+      set ge_build_dispatch_result_cur_ev to ge_build_dispatch_result_restore_t.cur_ev
+      set ge_build_dispatch_result_delivered to ge_build_dispatch_result_restore_t.delivered
+      set ge_build_dispatch_result_call_order to ge_build_dispatch_result_restore_t.call_order
+      set ge_build_dispatch_result_tindex to ge_build_dispatch_result_restore_t.tindex
+      set ge_build_dispatch_result_i to ge_build_dispatch_result_restore_t.i
+      if ge_build_dispatch_result_run_t_ok == no then
+        give 1 / 0
+      end
+      set ge_build_dispatch_result_cur_ev to ge_build_dispatch_result_rres_t.event
+      set ge_build_dispatch_result_delivered to ge_build_dispatch_result_rres_t.delivered
+      set ge_build_dispatch_result_call_order to ge_build_dispatch_result_rres_t.call_order
     end
     if ge_build_dispatch_result_cur_ev.bubbles == yes then
       if ge_build_dispatch_result_cur_ev.propagation_stopped == no and ge_build_dispatch_result_cur_ev.stop_immediate == no then
         let ge_build_dispatch_result_bi = ge_build_dispatch_result_tindex - 1
         while ge_build_dispatch_result_bi >= 0
           if ge_build_dispatch_result_cur_ev.propagation_stopped == no and ge_build_dispatch_result_cur_ev.stop_immediate == no and length of node_handlers(ge_build_dispatch_result_path[ge_build_dispatch_result_bi]) > 0 then
-            let ge_build_dispatch_result_snap_b = {path: ge_build_dispatch_result_path, target_node: ge_build_dispatch_result_target_node, target_id: ge_build_dispatch_result_target_id, cur_ev: ge_build_dispatch_result_cur_ev, delivered: ge_build_dispatch_result_delivered, call_order: ge_build_dispatch_result_call_order, tindex: ge_build_dispatch_result_tindex, i: ge_build_dispatch_result_i, bi: ge_build_dispatch_result_bi}
+            let ge_build_dispatch_result_snap_b = {root: ge_build_dispatch_result_root, ev: ge_build_dispatch_result_ev, resolved: ge_build_dispatch_result_resolved, budget: ge_build_dispatch_result_budget, path: copy_value_list(ge_build_dispatch_result_path), target_node: copy_node_boundary(ge_build_dispatch_result_target_node), target_id: ge_build_dispatch_result_target_id, cur_ev: ge_build_dispatch_result_cur_ev, delivered: copy_value_list(ge_build_dispatch_result_delivered), call_order: ge_build_dispatch_result_call_order, tindex: ge_build_dispatch_result_tindex, i: ge_build_dispatch_result_i, bi: ge_build_dispatch_result_bi}
             set build_dispatch_snapshot_stack to push(build_dispatch_snapshot_stack, ge_build_dispatch_result_snap_b)
-            let ge_build_dispatch_result_bres = run_node_handlers(ge_build_dispatch_result_path[ge_build_dispatch_result_bi], ge_build_dispatch_result_cur_ev, "bubble", ge_build_dispatch_result_delivered, ge_build_dispatch_result_call_order, ge_build_dispatch_result_path, ge_build_dispatch_result_root, ge_build_dispatch_result_target_id, ge_build_dispatch_result_budget)
+            let ge_build_dispatch_result_rres_b = nothing
+            let ge_build_dispatch_result_run_b_ok = yes
+            try
+              set ge_build_dispatch_result_rres_b to run_node_handlers(ge_build_dispatch_result_path[ge_build_dispatch_result_bi], ge_build_dispatch_result_cur_ev, "bubble", ge_build_dispatch_result_delivered, ge_build_dispatch_result_call_order, ge_build_dispatch_result_path, ge_build_dispatch_result_root, ge_build_dispatch_result_target_id, ge_build_dispatch_result_budget)
+              set ge_build_dispatch_result_run_b_ok to yes
+            catch ge_build_dispatch_result_run_b_err
+              set ge_build_dispatch_result_run_b_ok to no
+            end
             let ge_build_dispatch_result_snap_b_len = length of build_dispatch_snapshot_stack
             let ge_build_dispatch_result_restore_b = build_dispatch_snapshot_stack[ge_build_dispatch_result_snap_b_len - 1]
             set build_dispatch_snapshot_stack to take(build_dispatch_snapshot_stack, ge_build_dispatch_result_snap_b_len - 1)
+            set ge_build_dispatch_result_root to ge_build_dispatch_result_restore_b.root
+            set ge_build_dispatch_result_ev to ge_build_dispatch_result_restore_b.ev
+            set ge_build_dispatch_result_resolved to ge_build_dispatch_result_restore_b.resolved
+            set ge_build_dispatch_result_budget to ge_build_dispatch_result_restore_b.budget
             set ge_build_dispatch_result_path to ge_build_dispatch_result_restore_b.path
             set ge_build_dispatch_result_target_node to ge_build_dispatch_result_restore_b.target_node
             set ge_build_dispatch_result_target_id to ge_build_dispatch_result_restore_b.target_id
+            set ge_build_dispatch_result_cur_ev to ge_build_dispatch_result_restore_b.cur_ev
+            set ge_build_dispatch_result_delivered to ge_build_dispatch_result_restore_b.delivered
+            set ge_build_dispatch_result_call_order to ge_build_dispatch_result_restore_b.call_order
             set ge_build_dispatch_result_tindex to ge_build_dispatch_result_restore_b.tindex
             set ge_build_dispatch_result_i to ge_build_dispatch_result_restore_b.i
             set ge_build_dispatch_result_bi to ge_build_dispatch_result_restore_b.bi
-            set ge_build_dispatch_result_cur_ev to ge_build_dispatch_result_bres.event
-            set ge_build_dispatch_result_delivered to ge_build_dispatch_result_bres.delivered
-            set ge_build_dispatch_result_call_order to ge_build_dispatch_result_bres.call_order
+            if ge_build_dispatch_result_run_b_ok == no then
+              give 1 / 0
+            end
+            set ge_build_dispatch_result_cur_ev to ge_build_dispatch_result_rres_b.event
+            set ge_build_dispatch_result_delivered to ge_build_dispatch_result_rres_b.delivered
+            set ge_build_dispatch_result_call_order to ge_build_dispatch_result_rres_b.call_order
           end
           set ge_build_dispatch_result_bi to ge_build_dispatch_result_bi - 1
         end
@@ -2391,11 +2615,18 @@ module gui_events
 
   to dispatch_with_budget(ge_dispatch_with_budget_root, ge_dispatch_with_budget_event, ge_dispatch_with_budget_budget)
     if runtime_guard.depth >= max_dispatch_depth() then
+      set runtime_guard.last_work to 0
       give dispatch_empty_result(ge_dispatch_with_budget_event)
     end
     if runtime_guard.depth == 0 then
       set runtime_guard.work to 0
     end
+    let ge_dispatch_with_budget_start_work = runtime_guard.work
+    let ge_dispatch_with_budget_run_base = length of run_handlers_snapshot_stack
+    let ge_dispatch_with_budget_dispatch_base = length of build_dispatch_snapshot_stack
+    let ge_dispatch_with_budget_overlay_base = length of build_overlay_snapshot_stack
+    let ge_dispatch_with_budget_frame = {start_work: ge_dispatch_with_budget_start_work, run_base: ge_dispatch_with_budget_run_base, dispatch_base: ge_dispatch_with_budget_dispatch_base, overlay_base: ge_dispatch_with_budget_overlay_base, event: ge_dispatch_with_budget_event}
+    set dispatch_budget_frames to push(dispatch_budget_frames, ge_dispatch_with_budget_frame)
     set runtime_guard.depth to runtime_guard.depth + 1
     let ge_dispatch_with_budget_out = nothing
     let ge_dispatch_with_budget_ok = yes
@@ -2406,14 +2637,24 @@ module gui_events
       set ge_dispatch_with_budget_ok to no
     end
     set runtime_guard.depth to runtime_guard.depth - 1
+    let ge_dispatch_with_budget_frame_len = length of dispatch_budget_frames
+    let ge_dispatch_with_budget_restore = dispatch_budget_frames[ge_dispatch_with_budget_frame_len - 1]
+    set dispatch_budget_frames to take(dispatch_budget_frames, ge_dispatch_with_budget_frame_len - 1)
+    set run_handlers_snapshot_stack to take(run_handlers_snapshot_stack, ge_dispatch_with_budget_restore.run_base)
+    set build_dispatch_snapshot_stack to take(build_dispatch_snapshot_stack, ge_dispatch_with_budget_restore.dispatch_base)
+    set build_overlay_snapshot_stack to take(build_overlay_snapshot_stack, ge_dispatch_with_budget_restore.overlay_base)
+    let ge_dispatch_with_budget_spent = runtime_guard.work - ge_dispatch_with_budget_restore.start_work
+    if ge_dispatch_with_budget_spent < 0 then
+      set ge_dispatch_with_budget_spent to 0
+    end
+    set runtime_guard.last_work to ge_dispatch_with_budget_spent
     if runtime_guard.depth == 0 then
-      set runtime_guard.last_work to runtime_guard.work
       set runtime_guard.work to 0
     end
     if ge_dispatch_with_budget_ok == yes then
       give ge_dispatch_with_budget_out
     end
-    give dispatch_empty_result(ge_dispatch_with_budget_event)
+    give dispatch_empty_result(ge_dispatch_with_budget_restore.event)
   end
 
   to count_matching_handlers(ge_count_matching_handlers_node, ge_count_matching_handlers_type, ge_count_matching_handlers_phase, ge_count_matching_handlers_work)
@@ -2453,8 +2694,10 @@ module gui_events
     let ge_estimate_dispatch_deliveries_total = 0
     let ge_estimate_dispatch_deliveries_scans = 0
     let ge_estimate_dispatch_deliveries_exhausted = no
+    let ge_estimate_dispatch_deliveries_scan_base = runtime_guard.scan_work
+    let ge_estimate_dispatch_deliveries_traversal = 0
     if not (is_record(ge_estimate_dispatch_deliveries_root)) then
-      give {estimate: 0, scans: 0, exhausted: no}
+      give {estimate: 0, scans: 0, exhausted: no, traversal: 0}
     end
     let ge_estimate_dispatch_deliveries_budget_v = ge_estimate_dispatch_deliveries_budget
     if not (is_finite_number(ge_estimate_dispatch_deliveries_budget_v)) then
@@ -2464,7 +2707,7 @@ module gui_events
       set ge_estimate_dispatch_deliveries_budget_v to max_deliveries_per_dispatch()
     end
     if ge_estimate_dispatch_deliveries_budget_v <= 0 then
-      give {estimate: 0, scans: 0, exhausted: no}
+      give {estimate: 0, scans: 0, exhausted: no, traversal: 0}
     end
     let ge_estimate_dispatch_deliveries_work_v = ge_estimate_dispatch_deliveries_work
     if not (is_finite_number(ge_estimate_dispatch_deliveries_work_v)) then
@@ -2474,10 +2717,14 @@ module gui_events
       set ge_estimate_dispatch_deliveries_work_v to 0
     end
     let ge_estimate_dispatch_deliveries_resolved = resolve_target(ge_estimate_dispatch_deliveries_root, ge_estimate_dispatch_deliveries_ev)
+    set ge_estimate_dispatch_deliveries_traversal to runtime_guard.scan_work - ge_estimate_dispatch_deliveries_scan_base
+    if ge_estimate_dispatch_deliveries_traversal < 0 then
+      set ge_estimate_dispatch_deliveries_traversal to 0
+    end
     let ge_estimate_dispatch_deliveries_path = ge_estimate_dispatch_deliveries_resolved.path
     let ge_estimate_dispatch_deliveries_len = length of ge_estimate_dispatch_deliveries_path
     if ge_estimate_dispatch_deliveries_len == 0 then
-      give {estimate: 0, scans: 0, exhausted: no}
+      give {estimate: 0, scans: 0, exhausted: no, traversal: ge_estimate_dispatch_deliveries_traversal}
     end
     let ge_estimate_dispatch_deliveries_tindex = ge_estimate_dispatch_deliveries_len - 1
     let ge_estimate_dispatch_deliveries_i = 0
@@ -2514,7 +2761,7 @@ module gui_events
     if ge_estimate_dispatch_deliveries_total > ge_estimate_dispatch_deliveries_budget_v then
       set ge_estimate_dispatch_deliveries_total to ge_estimate_dispatch_deliveries_budget_v
     end
-    give {estimate: ge_estimate_dispatch_deliveries_total, scans: ge_estimate_dispatch_deliveries_scans, exhausted: ge_estimate_dispatch_deliveries_exhausted}
+    give {estimate: ge_estimate_dispatch_deliveries_total, scans: ge_estimate_dispatch_deliveries_scans, exhausted: ge_estimate_dispatch_deliveries_exhausted, traversal: ge_estimate_dispatch_deliveries_traversal}
   end
 
   to dispatch(ge_dispatch_root, ge_dispatch_event)
@@ -2609,7 +2856,34 @@ module gui_events
         set ge_dispatch_many_truncated to yes
         set ge_dispatch_many_reason to "batch_budget"
       else
-        let ge_dispatch_many_res = dispatch_with_budget(ge_dispatch_many_root, ge_dispatch_many_events[ge_dispatch_many_i], ge_dispatch_many_budget)
+        let ge_dispatch_many_frame = {root: ge_dispatch_many_root, events: ge_dispatch_many_events, out: ge_dispatch_many_out, requested: ge_dispatch_many_requested, count: ge_dispatch_many_count, over: ge_dispatch_many_over, i: ge_dispatch_many_i, budget: ge_dispatch_many_budget, work: ge_dispatch_many_work, active: ge_dispatch_many_active, truncated: ge_dispatch_many_truncated, reason: ge_dispatch_many_reason}
+        set dispatch_many_frames to push(dispatch_many_frames, ge_dispatch_many_frame)
+        let ge_dispatch_many_res = nothing
+        let ge_dispatch_many_call_ok = yes
+        try
+          set ge_dispatch_many_res to dispatch_with_budget(ge_dispatch_many_root, ge_dispatch_many_events[ge_dispatch_many_i], ge_dispatch_many_budget)
+          set ge_dispatch_many_call_ok to yes
+        catch ge_dispatch_many_err
+          set ge_dispatch_many_call_ok to no
+        end
+        let ge_dispatch_many_frame_len = length of dispatch_many_frames
+        let ge_dispatch_many_restore = dispatch_many_frames[ge_dispatch_many_frame_len - 1]
+        set dispatch_many_frames to take(dispatch_many_frames, ge_dispatch_many_frame_len - 1)
+        set ge_dispatch_many_root to ge_dispatch_many_restore.root
+        set ge_dispatch_many_events to ge_dispatch_many_restore.events
+        set ge_dispatch_many_out to ge_dispatch_many_restore.out
+        set ge_dispatch_many_requested to ge_dispatch_many_restore.requested
+        set ge_dispatch_many_count to ge_dispatch_many_restore.count
+        set ge_dispatch_many_over to ge_dispatch_many_restore.over
+        set ge_dispatch_many_i to ge_dispatch_many_restore.i
+        set ge_dispatch_many_budget to ge_dispatch_many_restore.budget
+        set ge_dispatch_many_work to ge_dispatch_many_restore.work
+        set ge_dispatch_many_active to ge_dispatch_many_restore.active
+        set ge_dispatch_many_truncated to ge_dispatch_many_restore.truncated
+        set ge_dispatch_many_reason to ge_dispatch_many_restore.reason
+        if ge_dispatch_many_call_ok == no then
+          give 1 / 0
+        end
         set ge_dispatch_many_out to push(ge_dispatch_many_out, ge_dispatch_many_res)
         let ge_dispatch_many_used = ge_dispatch_many_res.delivered_count
         if ge_dispatch_many_used > ge_dispatch_many_budget then
@@ -2733,19 +3007,23 @@ module gui_events
     let ge_truncate_tui_line_gs = text.graphemes(ge_truncate_tui_line_probe)
     if length of ge_truncate_tui_line_gs <= ge_truncate_tui_line_lim then
       if ge_truncate_tui_line_scan >= ge_truncate_tui_line_total then
-        give ge_truncate_tui_line_value
+        give cap_text_codepoints(ge_truncate_tui_line_value, ge_truncate_tui_line_lim)
       end
-      give join(ge_truncate_tui_line_gs, "")
+      give cap_text_codepoints(join(ge_truncate_tui_line_gs, ""), ge_truncate_tui_line_lim)
     end
     if ge_truncate_tui_line_lim <= 3 then
-      give join(take(ge_truncate_tui_line_gs, ge_truncate_tui_line_lim), "")
+      give cap_text_codepoints(join(take(ge_truncate_tui_line_gs, ge_truncate_tui_line_lim), ""), ge_truncate_tui_line_lim)
     end
-    give join(take(ge_truncate_tui_line_gs, ge_truncate_tui_line_lim - 3), "") + "..."
+    give cap_text_codepoints(join(take(ge_truncate_tui_line_gs, ge_truncate_tui_line_lim - 3), "") + "...", ge_truncate_tui_line_lim)
   end
 
   to append_tui_bounded_line(ge_append_tui_bounded_line_lines, ge_append_tui_bounded_line_line, ge_append_tui_bounded_line_used, ge_append_tui_bounded_line_limit)
     let ge_append_tui_bounded_line_clean = truncate_tui_line(ge_append_tui_bounded_line_line, max_tui_line_length())
-    let ge_append_tui_bounded_line_len = text.grapheme_count(ge_append_tui_bounded_line_clean)
+    let ge_append_tui_bounded_line_graphemes = text.grapheme_count(ge_append_tui_bounded_line_clean)
+    let ge_append_tui_bounded_line_len = text.length(ge_append_tui_bounded_line_clean)
+    if ge_append_tui_bounded_line_len < ge_append_tui_bounded_line_graphemes then
+      set ge_append_tui_bounded_line_len to ge_append_tui_bounded_line_graphemes
+    end
     let ge_append_tui_bounded_line_used_v = ge_append_tui_bounded_line_used
     if not (is_finite_number(ge_append_tui_bounded_line_used_v)) or ge_append_tui_bounded_line_used_v < 0 then
       set ge_append_tui_bounded_line_used_v to 0
@@ -2796,8 +3074,11 @@ module gui_events
     let ge_render_tui_dispatch_bounded_delivered = ge_render_tui_dispatch_bounded_result.delivered
     let ge_render_tui_dispatch_bounded_valid_count = 0
     let ge_render_tui_dispatch_bounded_rendered = 0
+    let ge_render_tui_dispatch_bounded_raw_len = 0
+    let ge_render_tui_dispatch_bounded_delivered_malformed = no
     if is_list(ge_render_tui_dispatch_bounded_delivered) then
-      let ge_render_tui_dispatch_bounded_scan_limit = length of ge_render_tui_dispatch_bounded_delivered
+      set ge_render_tui_dispatch_bounded_raw_len to length of ge_render_tui_dispatch_bounded_delivered
+      let ge_render_tui_dispatch_bounded_scan_limit = ge_render_tui_dispatch_bounded_raw_len
       if ge_render_tui_dispatch_bounded_scan_limit > max_deliveries_per_dispatch() then
         set ge_render_tui_dispatch_bounded_scan_limit to max_deliveries_per_dispatch()
       end
@@ -2838,11 +3119,29 @@ module gui_events
         end
         set ge_render_tui_dispatch_bounded_i to ge_render_tui_dispatch_bounded_i + 1
       end
+    else
+      if not (ge_render_tui_dispatch_bounded_delivered is nothing) then
+        set ge_render_tui_dispatch_bounded_delivered_malformed to yes
+      end
     end
     let ge_render_tui_dispatch_bounded_dcount = ge_render_tui_dispatch_bounded_valid_count
-    let ge_render_tui_dispatch_bounded_claimed = sanitize_whole(ge_render_tui_dispatch_bounded_result.delivered_count, 0, 0, max_deliveries_per_dispatch())
+    let ge_render_tui_dispatch_bounded_claimed_raw = ge_render_tui_dispatch_bounded_result.delivered_count
+    let ge_render_tui_dispatch_bounded_claimed = sanitize_whole(ge_render_tui_dispatch_bounded_claimed_raw, 0, 0, max_deliveries_per_dispatch())
     let ge_render_tui_dispatch_bounded_untrusted = no
     if ge_render_tui_dispatch_bounded_claimed != ge_render_tui_dispatch_bounded_valid_count then
+      set ge_render_tui_dispatch_bounded_untrusted to yes
+    end
+    if ge_render_tui_dispatch_bounded_raw_len > max_deliveries_per_dispatch() or ge_render_tui_dispatch_bounded_raw_len != ge_render_tui_dispatch_bounded_valid_count then
+      set ge_render_tui_dispatch_bounded_untrusted to yes
+    end
+    if not (is_number(ge_render_tui_dispatch_bounded_claimed_raw)) then
+      set ge_render_tui_dispatch_bounded_untrusted to yes
+    else
+      if not (is_finite_number(ge_render_tui_dispatch_bounded_claimed_raw)) or ge_render_tui_dispatch_bounded_claimed_raw > max_deliveries_per_dispatch() or ge_render_tui_dispatch_bounded_claimed_raw < 0 or ge_render_tui_dispatch_bounded_claimed_raw != floor(ge_render_tui_dispatch_bounded_claimed_raw) then
+        set ge_render_tui_dispatch_bounded_untrusted to yes
+      end
+    end
+    if ge_render_tui_dispatch_bounded_delivered_malformed == yes then
       set ge_render_tui_dispatch_bounded_untrusted to yes
     end
     let ge_render_tui_dispatch_bounded_footer = "result stopped=" + yesno_label(ge_render_tui_dispatch_bounded_result.stopped) + " default_prevented=" + yesno_label(ge_render_tui_dispatch_bounded_result.default_prevented) + " handled=" + yesno_label(ge_render_tui_dispatch_bounded_result.handled) + " delivered=" + to_text(ge_render_tui_dispatch_bounded_dcount)
@@ -2913,7 +3212,7 @@ module gui_events
           set ge_render_tui_dispatch_many_sub_budget to ge_render_tui_dispatch_many_remaining
         end
         let ge_render_tui_dispatch_many_rendered = render_tui_dispatch_bounded(ge_render_tui_dispatch_many_results[ge_render_tui_dispatch_many_i], ge_render_tui_dispatch_many_sub_budget)
-        if ge_render_tui_dispatch_many_rendered.used <= 0 or not (is_text(ge_render_tui_dispatch_many_rendered.text)) or text.grapheme_count(ge_render_tui_dispatch_many_rendered.text) == 0 then
+        if ge_render_tui_dispatch_many_rendered.used <= 0 or not (is_text(ge_render_tui_dispatch_many_rendered.text)) or text.length(ge_render_tui_dispatch_many_rendered.text) == 0 then
           set ge_render_tui_dispatch_many_truncated to yes
           set ge_render_tui_dispatch_many_reason to "batch_budget"
         else
@@ -2942,7 +3241,10 @@ module gui_events
       if length of ge_render_tui_dispatch_many_out > 0 then
         set ge_render_tui_dispatch_many_msep to 1
       end
-      let ge_render_tui_dispatch_many_mlen = text.grapheme_count(ge_render_tui_dispatch_many_marker)
+      let ge_render_tui_dispatch_many_mlen = text.length(ge_render_tui_dispatch_many_marker)
+      if ge_render_tui_dispatch_many_mlen < text.grapheme_count(ge_render_tui_dispatch_many_marker) then
+        set ge_render_tui_dispatch_many_mlen to text.grapheme_count(ge_render_tui_dispatch_many_marker)
+      end
       if ge_render_tui_dispatch_many_used + ge_render_tui_dispatch_many_msep + ge_render_tui_dispatch_many_mlen <= ge_render_tui_dispatch_many_limit_budget then
         set ge_render_tui_dispatch_many_out to push(ge_render_tui_dispatch_many_out, ge_render_tui_dispatch_many_marker)
         set ge_render_tui_dispatch_many_used to ge_render_tui_dispatch_many_used + ge_render_tui_dispatch_many_msep + ge_render_tui_dispatch_many_mlen
@@ -3125,16 +3427,30 @@ module gui_events
       let ge_build_overlay_frame_zero_result = dispatch_empty_result(ge_build_overlay_frame_event)
       give {target: ge_build_overlay_frame_target, x: ge_build_overlay_frame_lay.x, y: ge_build_overlay_frame_lay.y, width: ge_build_overlay_frame_frame_w, height: ge_build_overlay_frame_frame_h, hit_found: no, target_id: "", path_ids: [], delivered_count: 0, event: ge_build_overlay_frame_zero_result.event, dispatch: ge_build_overlay_frame_zero_result, commands: ge_build_overlay_frame_commands}
     end
-    let ge_build_overlay_frame_snap = {lay: ge_build_overlay_frame_lay, commands: ge_build_overlay_frame_commands, frame_w: ge_build_overlay_frame_frame_w, frame_h: ge_build_overlay_frame_frame_h}
+    let ge_build_overlay_frame_snap = {target: ge_build_overlay_frame_target, root: ge_build_overlay_frame_root, event: ge_build_overlay_frame_event, layout: ge_build_overlay_frame_layout, lay: ge_build_overlay_frame_lay, commands: ge_build_overlay_frame_commands, frame_w: ge_build_overlay_frame_frame_w, frame_h: ge_build_overlay_frame_frame_h}
     set build_overlay_snapshot_stack to push(build_overlay_snapshot_stack, ge_build_overlay_frame_snap)
-    let ge_build_overlay_frame_result = dispatch(ge_build_overlay_frame_root, ge_build_overlay_frame_event)
+    let ge_build_overlay_frame_result = nothing
+    let ge_build_overlay_frame_dispatch_ok = yes
+    try
+      set ge_build_overlay_frame_result to dispatch(ge_build_overlay_frame_root, ge_build_overlay_frame_event)
+      set ge_build_overlay_frame_dispatch_ok to yes
+    catch ge_build_overlay_frame_dispatch_err
+      set ge_build_overlay_frame_dispatch_ok to no
+    end
     let ge_build_overlay_frame_snap_len = length of build_overlay_snapshot_stack
     let ge_build_overlay_frame_restore = build_overlay_snapshot_stack[ge_build_overlay_frame_snap_len - 1]
     set build_overlay_snapshot_stack to take(build_overlay_snapshot_stack, ge_build_overlay_frame_snap_len - 1)
+    set ge_build_overlay_frame_target to ge_build_overlay_frame_restore.target
+    set ge_build_overlay_frame_root to ge_build_overlay_frame_restore.root
+    set ge_build_overlay_frame_event to ge_build_overlay_frame_restore.event
+    set ge_build_overlay_frame_layout to ge_build_overlay_frame_restore.layout
     set ge_build_overlay_frame_lay to ge_build_overlay_frame_restore.lay
     set ge_build_overlay_frame_commands to ge_build_overlay_frame_restore.commands
     set ge_build_overlay_frame_frame_w to ge_build_overlay_frame_restore.frame_w
     set ge_build_overlay_frame_frame_h to ge_build_overlay_frame_restore.frame_h
+    if ge_build_overlay_frame_dispatch_ok == no then
+      set ge_build_overlay_frame_result to dispatch_empty_result(ge_build_overlay_frame_event)
+    end
     let ge_build_overlay_frame_clean_tid = ""
     if is_text(ge_build_overlay_frame_result.target_id) then
       set ge_build_overlay_frame_clean_tid to sanitize_text_value(ge_build_overlay_frame_result.target_id, max_text_length())
@@ -3221,8 +3537,11 @@ module gui_events
     set ge_wasm_commands_out to push(ge_wasm_commands_out, {op: "event", type: ge_wasm_commands_ev.type, x: ge_wasm_commands_ev.x, y: ge_wasm_commands_ev.y, valid_point: ge_wasm_commands_ev.valid_point, key: ge_wasm_commands_ev.key, target: ge_wasm_commands_tgt, timestamp: ge_wasm_commands_ev.timestamp})
     let ge_wasm_commands_delivered = ge_wasm_commands_result.delivered
     let ge_wasm_commands_valid_count = 0
+    let ge_wasm_commands_raw_len = 0
+    let ge_wasm_commands_delivered_malformed = no
     if is_list(ge_wasm_commands_delivered) then
-      let ge_wasm_commands_scan_limit = length of ge_wasm_commands_delivered
+      set ge_wasm_commands_raw_len to length of ge_wasm_commands_delivered
+      let ge_wasm_commands_scan_limit = ge_wasm_commands_raw_len
       if ge_wasm_commands_scan_limit > max_deliveries_per_dispatch() then
         set ge_wasm_commands_scan_limit to max_deliveries_per_dispatch()
       end
@@ -3238,8 +3557,31 @@ module gui_events
         end
         set ge_wasm_commands_i to ge_wasm_commands_i + 1
       end
+    else
+      if not (ge_wasm_commands_delivered is nothing) then
+        set ge_wasm_commands_delivered_malformed to yes
+      end
     end
     let ge_wasm_commands_dcount = ge_wasm_commands_valid_count
+    let ge_wasm_commands_claimed = sanitize_whole(ge_wasm_commands_result.delivered_count, 0, 0, max_deliveries_per_dispatch())
+    let ge_wasm_commands_untrusted = no
+    if ge_wasm_commands_claimed != ge_wasm_commands_valid_count then
+      set ge_wasm_commands_untrusted to yes
+    end
+    if ge_wasm_commands_raw_len > max_deliveries_per_dispatch() or ge_wasm_commands_raw_len != ge_wasm_commands_valid_count then
+      set ge_wasm_commands_untrusted to yes
+    end
+    let ge_wasm_commands_claimed_raw = ge_wasm_commands_result.delivered_count
+    if not (is_number(ge_wasm_commands_claimed_raw)) then
+      set ge_wasm_commands_untrusted to yes
+    else
+      if not (is_finite_number(ge_wasm_commands_claimed_raw)) or ge_wasm_commands_claimed_raw > max_deliveries_per_dispatch() or ge_wasm_commands_claimed_raw < 0 or ge_wasm_commands_claimed_raw != floor(ge_wasm_commands_claimed_raw) then
+        set ge_wasm_commands_untrusted to yes
+      end
+    end
+    if ge_wasm_commands_delivered_malformed == yes then
+      set ge_wasm_commands_untrusted to yes
+    end
     let ge_wasm_commands_stopped = no
     if ge_wasm_commands_result.stopped == yes then
       set ge_wasm_commands_stopped to yes
@@ -3253,7 +3595,11 @@ module gui_events
       set ge_wasm_commands_handled to yes
     end
     if length of ge_wasm_commands_out < max_wasm_commands_per_dispatch() then
-      set ge_wasm_commands_out to push(ge_wasm_commands_out, {op: "result", stopped: ge_wasm_commands_stopped, default_prevented: ge_wasm_commands_pd, handled: ge_wasm_commands_handled, delivered_count: ge_wasm_commands_dcount})
+      let ge_wasm_commands_result_cmd = {op: "result", stopped: ge_wasm_commands_stopped, default_prevented: ge_wasm_commands_pd, handled: ge_wasm_commands_handled, delivered_count: ge_wasm_commands_dcount}
+      if ge_wasm_commands_untrusted == yes then
+        set ge_wasm_commands_result_cmd to {op: "result", stopped: ge_wasm_commands_stopped, default_prevented: ge_wasm_commands_pd, handled: ge_wasm_commands_handled, delivered_count: ge_wasm_commands_dcount, untrusted: yes, truncated: yes}
+      end
+      set ge_wasm_commands_out to push(ge_wasm_commands_out, ge_wasm_commands_result_cmd)
     end
     give ge_wasm_commands_out
   end
@@ -3286,7 +3632,7 @@ module gui_events
         let ge_wasm_event_stream_scan_weight = 8
         let ge_wasm_event_stream_scan_budget = floor(ge_wasm_event_stream_remaining_work / ge_wasm_event_stream_scan_weight)
         let ge_wasm_event_stream_est = estimate_dispatch_deliveries(ge_wasm_event_stream_root, ge_wasm_event_stream_events[ge_wasm_event_stream_i], ge_wasm_event_stream_budget, ge_wasm_event_stream_scan_budget)
-        set ge_wasm_event_stream_work to ge_wasm_event_stream_work + ge_wasm_event_stream_est.scans * ge_wasm_event_stream_scan_weight
+        set ge_wasm_event_stream_work to ge_wasm_event_stream_work + ge_wasm_event_stream_est.scans * ge_wasm_event_stream_scan_weight + ge_wasm_event_stream_est.traversal
         if ge_wasm_event_stream_est.exhausted == yes or ge_wasm_event_stream_work >= max_batch_work() then
           set ge_wasm_event_stream_truncated to yes
           set ge_wasm_event_stream_reason to "batch_budget"
@@ -3304,7 +3650,37 @@ module gui_events
               set ge_wasm_event_stream_dispatch_budget to ge_wasm_event_stream_cmd_cap
               set ge_wasm_event_stream_cmd_clamped to yes
             end
-            let ge_wasm_event_stream_result = dispatch_with_budget(ge_wasm_event_stream_root, ge_wasm_event_stream_events[ge_wasm_event_stream_i], ge_wasm_event_stream_dispatch_budget)
+            let ge_wasm_event_stream_frame = {root: ge_wasm_event_stream_root, events: ge_wasm_event_stream_events, out: ge_wasm_event_stream_out, input_count: ge_wasm_event_stream_input_count, limit: ge_wasm_event_stream_limit, input_over: ge_wasm_event_stream_input_over, commands: ge_wasm_event_stream_commands, emitted: ge_wasm_event_stream_emitted, i: ge_wasm_event_stream_i, budget: ge_wasm_event_stream_budget, work: ge_wasm_event_stream_work, truncated: ge_wasm_event_stream_truncated, reason: ge_wasm_event_stream_reason, dispatch_budget: ge_wasm_event_stream_dispatch_budget, cmd_clamped: ge_wasm_event_stream_cmd_clamped}
+            set wasm_event_stream_frames to push(wasm_event_stream_frames, ge_wasm_event_stream_frame)
+            let ge_wasm_event_stream_result = nothing
+            let ge_wasm_event_stream_call_ok = yes
+            try
+              set ge_wasm_event_stream_result to dispatch_with_budget(ge_wasm_event_stream_root, ge_wasm_event_stream_events[ge_wasm_event_stream_i], ge_wasm_event_stream_dispatch_budget)
+              set ge_wasm_event_stream_call_ok to yes
+            catch ge_wasm_event_stream_err
+              set ge_wasm_event_stream_call_ok to no
+            end
+            let ge_wasm_event_stream_frame_len = length of wasm_event_stream_frames
+            let ge_wasm_event_stream_restore = wasm_event_stream_frames[ge_wasm_event_stream_frame_len - 1]
+            set wasm_event_stream_frames to take(wasm_event_stream_frames, ge_wasm_event_stream_frame_len - 1)
+            set ge_wasm_event_stream_root to ge_wasm_event_stream_restore.root
+            set ge_wasm_event_stream_events to ge_wasm_event_stream_restore.events
+            set ge_wasm_event_stream_out to ge_wasm_event_stream_restore.out
+            set ge_wasm_event_stream_input_count to ge_wasm_event_stream_restore.input_count
+            set ge_wasm_event_stream_limit to ge_wasm_event_stream_restore.limit
+            set ge_wasm_event_stream_input_over to ge_wasm_event_stream_restore.input_over
+            set ge_wasm_event_stream_commands to ge_wasm_event_stream_restore.commands
+            set ge_wasm_event_stream_emitted to ge_wasm_event_stream_restore.emitted
+            set ge_wasm_event_stream_i to ge_wasm_event_stream_restore.i
+            set ge_wasm_event_stream_budget to ge_wasm_event_stream_restore.budget
+            set ge_wasm_event_stream_work to ge_wasm_event_stream_restore.work
+            set ge_wasm_event_stream_truncated to ge_wasm_event_stream_restore.truncated
+            set ge_wasm_event_stream_reason to ge_wasm_event_stream_restore.reason
+            set ge_wasm_event_stream_dispatch_budget to ge_wasm_event_stream_restore.dispatch_budget
+            set ge_wasm_event_stream_cmd_clamped to ge_wasm_event_stream_restore.cmd_clamped
+            if ge_wasm_event_stream_call_ok == no then
+              give 1 / 0
+            end
             let ge_wasm_event_stream_cmds = wasm_commands(ge_wasm_event_stream_result)
             set ge_wasm_event_stream_commands to push(ge_wasm_event_stream_commands, {op: "dispatch", index: ge_wasm_event_stream_i})
             let ge_wasm_event_stream_j = 0
